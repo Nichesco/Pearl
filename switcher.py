@@ -65,7 +65,7 @@ NEB_BENCHMARKS_GHS = [
 ACTIVE_STATUSES = {"running", "deploying", "pending"}
 
 
-def http_json(url, method="GET", headers=None, payload=None, timeout=12):
+def http_json(url, method="GET", headers=None, payload=None, timeout=20, retries=3):
     req_headers = {"Accept": "application/json", "User-Agent": "pearl-salad-switcher/1.0"}
     data = None
     if payload is not None:
@@ -75,10 +75,20 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=12):
         )
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace").strip()
-        return json.loads(body) if body else None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                return json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            # retry only transient server/rate-limit errors; 4xx callers inspect e.code/body
+            if e.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == retries - 1:
+                raise
+        time.sleep(2 * (attempt + 1))
 
 
 def fetch_pearl_price_usd():
