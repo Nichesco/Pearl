@@ -9,8 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /miner
 
-ARG OZM_URL="https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.6/onezerominer-linux-1.8.6.tar.gz"
-ARG OZM_SHA256="47ea652dcc7bacd49102203aab149dd6f678471e5fd69e68622363e0747c0f00"
+ARG OZM_URL="https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.7/onezerominer-linux-1.8.7.tar.gz"
+ARG OZM_SHA256="01b5ebfcba19dbc5ae449af917831accaec8b2de7e26c813ae720fa108585a00"
 
 RUN curl -fsSL "$OZM_URL" -o /tmp/ozm.tar.gz \
     && echo "${OZM_SHA256}  /tmp/ozm.tar.gz" | sha256sum -c - \

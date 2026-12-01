@@ -356,6 +356,13 @@ def plan_actions(
     planned_daily_spend = 0.0
     for c in candidates:
         grp_start, grp_stop = (start_roi_pct, stop_roi_pct) if c["priority"] == "batch" else (low_start, low_stop)
+        if c["env"].get("MIN_ROI_PCT"):
+            try:
+                min_roi = float(c["env"]["MIN_ROI_PCT"])
+                grp_start = max(grp_start, min_roi)
+                grp_stop = max(grp_stop, min_roi)
+            except ValueError:
+                pass
         min_needed_roi = grp_stop if c["is_active"] else grp_start
         if c["roi_pct"] < min_needed_roi:
             if c["is_active"]:
@@ -559,6 +566,15 @@ def run_self_test():
     assert by_mix["5090-low-neg"] == "STOP", by_mix
     assert by_mix["5070ti-batch-zero"] == "START", by_mix
     assert abs(spend_mix - (0.102 * 24.0 * 2)) < 0.01, spend_mix
+
+    # 5b. Per-group MIN_ROI_PCT override stops running low group below its custom floor
+    custom_low = [
+        {"name": "2070-low-15", "priority": "low", "replicas": 2,
+         "current_state": {"status": "running", "instance_status_counts": {"running_count": 2}},
+         "container": {"resources": {"gpu_classes": ["g4070low"]}, "environment_variables": {**env_ok, "MIN_ROI_PCT": "15"}}},
+    ]
+    c_custom, _, _ = plan_actions(custom_low, gpu_classes_ext, 0.084, 20.0, 15.0, 10.0, 2.0, low_start_roi_pct=2.0, low_stop_roi_pct=0.0)
+    assert c_custom[0]["action"] == "STOP", c_custom
 
     # 6. NEB group ROI start/stop & rollout exclusion
     neb_env = {"COIN": "NEB", "USERNAME": "neb1test", "POOL_URL": "stratum+ssl://neb.suprnova.cc:7806"}
