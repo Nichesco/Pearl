@@ -53,13 +53,27 @@ GPU_BENCHMARKS_THS = [
     ("Stable Diffusion Compatible", 60.0),
 ]
 
+# shortcut: non-5090/5070Ti NEB GH/s figures are proportional estimates; calibrate from live dual logs
 NEB_BENCHMARKS_GHS = [
     ("RTX 5090 Laptop", None),
     ("RTX 5090", 1.72),
     ("RTX 4090 Laptop", None),
     ("RTX 4090", 1.25),
+    ("RTX 5080 Laptop", None),
+    ("RTX 5080", 0.82),
+    ("RTX 4080 Laptop", None),
+    ("RTX 4080", 0.60),
     ("RTX 5070 Ti Laptop", None),
     ("RTX 5070 Ti", 0.59),
+    ("RTX 4070 Ti Super", 0.56),
+    ("RTX 4070 Ti", 0.50),
+    ("RTX 4070 Laptop", None),
+    ("RTX 4070", 0.43),
+    ("RTX 5070 Laptop", None),
+    ("RTX 5070", 0.42),
+    ("RTX 3080 Ti Laptop", None),
+    ("RTX 3080 Ti", 0.44),
+    ("RTX 2080 Ti", 0.30),
 ]
 
 ACTIVE_STATUSES = {"running", "deploying", "pending"}
