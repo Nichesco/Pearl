@@ -29,6 +29,16 @@ RUN curl -fsSL "$WILDRIG_URL" -o /tmp/wildrig.tar.gz \
     && chmod +x /miner/wildrig-multi \
     && test -x /miner/wildrig-multi
 
+ARG SRB_URL="https://github.com/doktor83/SRBMiner-Multi/releases/download/3.9.2/SRBMiner-Multi-3-9-2-Linux.tar.gz"
+ARG SRB_SHA256="c358fea20d6ae4d48445d8ad25d8b7bd5aaf6f30270bd3f13b2b8ac3ef701a55"
+
+RUN curl -fsSL "$SRB_URL" -o /tmp/srb.tar.gz \
+    && echo "${SRB_SHA256}  /tmp/srb.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/srb.tar.gz --strip-components=1 -C /miner SRBMiner-Multi-3-9-2/SRBMiner-MULTI \
+    && rm -f /tmp/srb.tar.gz \
+    && chmod +x /miner/SRBMiner-MULTI \
+    && test -x /miner/SRBMiner-MULTI
+
 COPY entrypoint.sh /miner/entrypoint.sh
 RUN sed -i 's/\r$//' /miner/entrypoint.sh && chmod +x /miner/entrypoint.sh && bash -n /miner/entrypoint.sh
 

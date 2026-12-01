@@ -144,6 +144,14 @@ def match_neb_ghs(gpu_name):
 
 
 def group_coin(env):
+    if (
+        (env.get("MINER") or "").lower() == "srbminer"
+        and env.get("NEB_POOL")
+        and env.get("NEB_WALLET")
+        and env.get("POOL")
+        and env.get("WALLET")
+    ):
+        return "DUAL"
     if env.get("POOL") and env.get("WALLET"):
         return "PRL"
     if (env.get("COIN") or "").upper() == "NEB" and env.get("USERNAME"):
@@ -274,18 +282,28 @@ def plan_actions(
             continue
 
         gpu_name = gclass.get("name", "?")
+        est_neb = None
         if coin == "PRL":
             est_rate = match_gpu_ths(gpu_name)
             if est_rate is None:
                 skipped.append((name, f"no TH/s benchmark for '{gpu_name}'"))
                 continue
-        else:
+        elif coin == "NEB":
             if neb_usd_per_gh_hr_gross is None:
                 skipped.append((name, "NEB market stats unavailable"))
                 continue
             est_rate = match_neb_ghs(gpu_name)
             if est_rate is None:
                 skipped.append((name, f"no NEB GH/s benchmark for '{gpu_name}'"))
+                continue
+        else:  # DUAL: SRBMiner Job Mode 3 (neb_tess + pearlhash)
+            est_rate = match_gpu_ths(gpu_name)
+            est_neb = match_neb_ghs(gpu_name)
+            if est_rate is None or est_neb is None:
+                skipped.append((name, f"no dual PRL+NEB benchmark for '{gpu_name}'"))
+                continue
+            if neb_usd_per_gh_hr_gross is None:
+                skipped.append((name, "NEB market stats unavailable for dual group"))
                 continue
 
         priority = (g.get("priority") or "batch").lower()
@@ -321,8 +339,14 @@ def plan_actions(
 
         if coin == "PRL":
             rev_hr = (est_rate / 100.0) * usd_per_100th_hr_gross * (1.0 - fee_pct / 100.0)
-        else:
+        elif coin == "NEB":
             rev_hr = est_rate * neb_usd_per_gh_hr_gross * (1.0 - fee_pct / 100.0)
+        else:
+            # shortcut: conservative Job Mode 3 split (0.70x blended NEB during TESS + 0.65x PRL during Kepler); calibrate from live logs
+            rev_hr = (
+                (0.70 * est_neb * neb_usd_per_gh_hr_gross * 0.97)
+                + (0.65 * (est_rate / 100.0) * usd_per_100th_hr_gross * 0.9815)
+            )
         roi_pct = ((rev_hr - hourly_cost) / hourly_cost) * 100.0
         daily_profit = (rev_hr - hourly_cost) * 24.0 * running_now
 
@@ -590,6 +614,17 @@ def run_self_test():
     assert c_neb_off[0]["action"] == "STOP", c_neb_off
     assert plan_rollout(neb_groups, "ghcr.io/nichesco/pearl:new") == []
 
+    # 7. Dual SRBMiner (neb_tess + pearlhash) group starts on combined ROI and is included in image rollout
+    dual_env = {**env_ok, "MINER": "srbminer", "NEB_POOL": "neb.rabidmining.com:3470", "NEB_WALLET": "neb1test"}
+    dual_groups = [
+        {"name": "dual5090batch", "priority": "batch", "replicas": 10,
+         "current_state": {"status": "stopped", "instance_status_counts": {"running_count": 0}},
+         "container": {"image": "ghcr.io/nichesco/pearl:old", "resources": {"gpu_classes": ["g5090"]}, "environment_variables": dual_env}},
+    ]
+    c_dual, _, _ = plan_actions(dual_groups, gpu_classes, 0.0703, 200.0, 15.0, 10.0, 2.0, neb_usd_per_gh_hr_gross=0.1345)
+    assert c_dual[0]["coin"] == "DUAL" and c_dual[0]["action"] == "START" and c_dual[0]["roi_pct"] > 35.0, c_dual
+    assert [n for n, _ in plan_rollout(dual_groups, "ghcr.io/nichesco/pearl:new")] == ["dual5090batch"]
+
     price, psrc = fetch_pearl_price_usd()
     net_h, rw, bt, nsrc = fetch_pearl_network()
     print(f"SELF-TEST PASSED | Live check: PEARL=${price:.4f} ({psrc}), net={net_h/1e18:.2f} EH/s ({nsrc})")
@@ -644,7 +679,7 @@ def main():
     avail_by_group = fetch_gpu_availability(groups, api_key, org)
 
     neb_usd_per_gh_hr_gross = None
-    if any(group_coin((g.get("container") or {}).get("environment_variables") or {}) == "NEB" for g in groups):
+    if any(group_coin((g.get("container") or {}).get("environment_variables") or {}) in ("NEB", "DUAL") for g in groups):
         try:
             neb_usd_per_gh_hr_gross, neb_price, neb_gh, neb_src = fetch_neb_usd_per_gh_hr_gross()
             print(f"NEB Market  : NEB=${neb_price:.4f} (CoinGecko) | Net={neb_gh:.1f} GH/s ({neb_src}) | Gross=${neb_usd_per_gh_hr_gross:.4f}/hr per GH/s\n")

@@ -19,9 +19,17 @@ PASS="${PASS:-x}"
 MIN_THS="${MIN_THS:-0}"
 HOURLY_COST="${HOURLY_COST:-0}"
 MIN_MARGIN="${MIN_MARGIN:-1.10}"
+NEB_POOL="${NEB_POOL:-}"
+NEB_WALLET="${NEB_WALLET:-}"
+DUAL_NEB=0
+if [ "$MINER" = "srbminer" ] && [ -n "$NEB_POOL" ] && [ -n "$NEB_WALLET" ]; then
+  DUAL_NEB=1
+fi
 if [ -z "${FEE_PCT:-}" ]; then
   if [ "$MINER" = "wildrig" ]; then
     FEE_PCT="1.0"
+  elif [ "$MINER" = "srbminer" ]; then
+    FEE_PCT="1.85"
   else
     FEE_PCT="2.0"
   fi
@@ -62,6 +70,7 @@ fetch_price_usd() {
 }
 
 refresh_dynamic_min_ths() {
+  [ "$DUAL_NEB" -eq 1 ] && return 0
   local enabled
   enabled=$(awk -v c="$HOURLY_COST" 'BEGIN { print (c + 0 > 0) ? 1 : 0 }')
   [ "$enabled" -eq 1 ] || return 0
@@ -153,8 +162,44 @@ elif [ "$MINER" = "onezerominer" ]; then
     --api-port 3001 \
     --disable-telemetry &
   MINER_PID=$!
+elif [ "$MINER" = "srbminer" ]; then
+  PRL_TLS="false"
+  case "$POOL" in stratum+ssl://*|ssl://*) PRL_TLS="true" ;; esac
+  PRL_HOST="${POOL#stratum+ssl://}"; PRL_HOST="${PRL_HOST#stratum+tcp://}"; PRL_HOST="${PRL_HOST#ssl://}"; PRL_HOST="${PRL_HOST#tcp://}"
+  PRL_USER="$WALLET"
+  case "$PRL_USER" in *.*) ;; *) PRL_USER="${PRL_USER}.${WORKER}" ;; esac
+  if [ "$DUAL_NEB" -eq 1 ]; then
+    NEB_TLS="false"
+    case "$NEB_POOL" in stratum+ssl://*|ssl://*) NEB_TLS="true" ;; esac
+    NEB_HOST="${NEB_POOL#stratum+ssl://}"; NEB_HOST="${NEB_HOST#stratum+tcp://}"; NEB_HOST="${NEB_HOST#ssl://}"; NEB_HOST="${NEB_HOST#tcp://}"
+    NEB_USER="$NEB_WALLET"
+    case "$NEB_USER" in *.*) ;; *) NEB_USER="${NEB_USER}.${WORKER}" ;; esac
+    echo "[boot] Dual SRBMiner Job Mode 3: neb_tess (${NEB_HOST}, tls=${NEB_TLS}) + pearlhash (${PRL_HOST}, tls=${PRL_TLS})"
+    /miner/SRBMiner-MULTI \
+      --disable-cpu \
+      --algorithm-gpu neb_tess \
+      --algorithm-gpu pearlhash \
+      --pool "$NEB_HOST" \
+      --pool "$PRL_HOST" \
+      --wallet "$NEB_USER" \
+      --wallet "$PRL_USER" \
+      --tls "${NEB_TLS},${PRL_TLS}" \
+      --api-enable \
+      --api-port 3001 &
+    MINER_PID=$!
+  else
+    /miner/SRBMiner-MULTI \
+      --disable-cpu \
+      --algorithm-gpu pearlhash \
+      --pool "$PRL_HOST" \
+      --wallet "$PRL_USER" \
+      --tls "$PRL_TLS" \
+      --api-enable \
+      --api-port 3001 &
+    MINER_PID=$!
+  fi
 else
-  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer' or 'wildrig'."
+  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer', 'wildrig', or 'srbminer'."
   sleep 30
   exit 1
 fi
@@ -184,8 +229,30 @@ while true; do
   fi
   TICKS=$((TICKS + 1))
 
-  RAW_HR=$(curl -fsS --max-time 5 --noproxy "*" http://127.0.0.1:3001/ 2>/dev/null \
-    | jq -r '(.algos[0].total_hashrate? // .total_hashrate? // .hashrate.total[0]? // .hashrate.total[1]? // .hashrate.total[2]? // 0)' 2>/dev/null || echo "0")
+  API_JSON=$(curl -fsS --max-time 5 --noproxy "*" http://127.0.0.1:3001/ 2>/dev/null || echo "{}")
+  if [ "$DUAL_NEB" -eq 1 ]; then
+    # SRBMiner Job Mode 3 runs neb_tess (slot 0) OR pearlhash (slot 1) depending on active NEB block type
+    NEB_HR=$(echo "$API_JSON" | jq -r '(.algorithms[0].hashrate.gpu.total? // (if (.algorithms[0].hashrate.total? | type) == "number" then .algorithms[0].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
+    PRL_HR=$(echo "$API_JSON" | jq -r '(.algorithms[1].hashrate.gpu.total? // (if (.algorithms[1].hashrate.total? | type) == "number" then .algorithms[1].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
+    NEB_GHS=$(awk -v h="${NEB_HR:-0}" 'BEGIN { printf "%.3f", (h + 0) / 1e9 }')
+    PRL_THS=$(awk -v h="${PRL_HR:-0}" 'BEGIN { printf "%.2f", (h + 0) / 1e12 }')
+    echo "[watchdog] miner=srbminer-dual neb=${NEB_GHS} GH/s | pearl=${PRL_THS} TH/s"
+    IS_ZERO=$(awk -v n="${NEB_HR:-0}" -v p="${PRL_HR:-0}" 'BEGIN { print ((n + 0) <= 1000 && (p + 0) <= 1e10) ? 1 : 0 }')
+    if [ "$IS_ZERO" -eq 1 ]; then
+      ZERO_STREAK=$((ZERO_STREAK + 1))
+      if [ "$ZERO_STREAK" -ge 3 ]; then
+        kill "$MINER_PID" 2>/dev/null || true
+        reallocate "Dead/firewalled dual node: 0 H/s on both NEB and PRL for 3 checks"
+      fi
+    else
+      ZERO_STREAK=0
+    fi
+    sleep 60
+    continue
+  fi
+
+  RAW_HR=$(echo "$API_JSON" \
+    | jq -r '(.algos[0].total_hashrate? // .algorithms[0].hashrate.gpu.total? // .total_hashrate? // .hashrate.total[0]? // .hashrate.total[1]? // .hashrate.total[2]? // 0)' 2>/dev/null || echo "0")
   RAW_HR="${RAW_HR:-0}"
 
   THS=$(awk -v hr="$RAW_HR" 'BEGIN { printf "%.2f", (hr + 0) / 1e12 }')
