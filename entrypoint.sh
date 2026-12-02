@@ -183,7 +183,8 @@ elif [ "$MINER" = "srbminer" ]; then
       --pool "$PRL_HOST" \
       --wallet "$NEB_USER" \
       --wallet "$PRL_USER" \
-      --tls "${NEB_TLS},${PRL_TLS}" \
+      --tls "$NEB_TLS" \
+      --tls "$PRL_TLS" \
       --api-enable \
       --api-port 3001 &
     MINER_PID=$!
