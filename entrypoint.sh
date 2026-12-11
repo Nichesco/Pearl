@@ -2,7 +2,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-if [ -z "${WALLET:-}" ]; then
+if [ -z "${WALLET:-}" ] && [ "${MINER:-}" != "nodara" ]; then
   echo "[error] WALLET environment variable is required."
   sleep 30
   exit 1
@@ -135,6 +135,23 @@ if command -v nvidia-smi >/dev/null 2>&1; then
       fi
     fi
   fi
+fi
+
+if [ "$MINER" = "nodara" ]; then
+  # Nodara testnet: RTX 30/40/50 only, driver 580+ (CUDA 13); ~7 GB of model files fetched on first start
+  if echo "${GPU_NAME:-}" | grep -Eqi "RTX 20|GTX|Quadro RTX|TITAN"; then
+    reallocate "Nodara needs RTX 30/40/50, got ${GPU_NAME}"
+  fi
+  if [ "${DRIVER%%.*}" -lt 580 ] 2>/dev/null; then
+    reallocate "NVIDIA driver ${DRIVER} < 580 required by Nodara"
+  fi
+  NODARA_WORKER=$(echo "$WORKER" | tr -cd 'A-Za-z0-9_-' | cut -c1-32)
+  [ -n "$NODARA_WORKER" ] || NODARA_WORKER=rig1
+  /miner/nodara/bin/nodara-miner --download-models --fetch-missing --models /miner/models \
+    || reallocate "Nodara model download failed"
+  echo "[boot] Starting miner=nodara -> pool=${NODARA_POOL} worker=${NODARA_WORKER}"
+  /miner/nodara/bin/nodara-miner --models /miner/models --pool "$NODARA_POOL" --user "${NODARA_WALLET}.${NODARA_WORKER}"
+  reallocate "nodara-miner exited (rc=$?)"
 fi
 
 refresh_dynamic_min_ths
