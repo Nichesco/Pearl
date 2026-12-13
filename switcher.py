@@ -666,8 +666,8 @@ def main():
         return
 
     max_daily_usd = float(os.environ.get("MAX_DAILY_USD", "20.0"))
-    start_roi_pct = float(os.environ.get("START_ROI_PCT", "0.0"))
-    stop_roi_pct = float(os.environ.get("STOP_ROI_PCT", "0.0"))
+    start_roi_pct = float(os.environ.get("START_ROI_PCT", "10.0"))
+    stop_roi_pct = float(os.environ.get("STOP_ROI_PCT", "5.0"))
     low_start_roi_pct = float(os.environ.get("LOW_START_ROI_PCT", "2.0"))
     low_stop_roi_pct = float(os.environ.get("LOW_STOP_ROI_PCT", "0.0"))
     default_fee_pct = float(os.environ.get("FEE_PCT", "2.0"))
