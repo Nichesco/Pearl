@@ -27,15 +27,14 @@ MIN_GPU_POWER_W = {
     "RTX 2080 Ti": 210,
 }
 
-# Targeted per-GPU queries ensure cheap 5090/4090 offers aren't crowded out of Vast's 64-item page cap.
-TARGET_GPUS = [
-    "RTX 5090",
-    "RTX 4090",
-    "RTX 5070 Ti",
-    "RTX 4070 Ti SUPER",
-    "RTX 4070 Ti",
-    "RTX 4070",
-    "RTX 3080 Ti",
+# Price-tier buckets cover every benchmarked desktop RTX model in both bid and on-demand
+# without high-end cards being crowded out of Vast's 64-offer page cap (10 queries total).
+GPU_SCAN_BUCKETS = [
+    ["RTX 5090"],
+    ["RTX 4090"],
+    ["RTX 5080", "RTX 4080", "RTX 4080S", "RTX 5070 Ti", "RTX 4070 Ti SUPER", "RTX 4070 Ti S", "RTX 4070 Ti", "RTX 3090 Ti", "RTX 3090"],
+    ["RTX 4070S", "RTX 4070", "RTX 5070", "RTX 3080 Ti", "RTX 3080", "RTX 2080 Ti"],
+    ["RTX 3070 Ti", "RTX 3070", "RTX 4060 Ti", "RTX 5060 Ti", "RTX 5060", "RTX 4060", "RTX 3060 Ti", "RTX 3060", "RTX 2080", "RTX 2070", "RTX 2060"],
 ]
 
 
@@ -147,13 +146,11 @@ def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, mi
 
     queries = []
     if allow_bid:
-        queries.append(("bid", {**base, "order": [["min_bid", "asc"]], "type": "bid", "limit": 64}))
-        for gpu in TARGET_GPUS:
-            queries.append(("bid", {**base, "gpu_name": {"eq": gpu}, "order": [["min_bid", "asc"]], "type": "bid", "limit": 20}))
+        for gpus in GPU_SCAN_BUCKETS:
+            queries.append(("bid", {**base, "gpu_name": {"in": gpus}, "order": [["min_bid", "asc"]], "type": "bid", "limit": 64}))
     if allow_on_demand:
-        queries.append(("on-demand", {**base, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 64}))
-        for gpu in ("RTX 5090", "RTX 4090"):
-            queries.append(("on-demand", {**base, "gpu_name": {"eq": gpu}, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 20}))
+        for gpus in GPU_SCAN_BUCKETS:
+            queries.append(("on-demand", {**base, "gpu_name": {"in": gpus}, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 64}))
 
     seen = set()
     out = []
@@ -517,7 +514,7 @@ def main():
         for d in destroys:
             print(f"  DESTROY id={d['id']} {d['label']:28s} ({d['reason']})")
 
-    # Show top 8 scored offers overall for visibility, plus planned RENT actions
+    # Show top 12 scored offers overall for visibility, plus planned RENT actions
     all_scored = [
         s for o, m in offers
         for s in [score_offer(o, m, usd_per_100th_hr, cfg)]
@@ -525,7 +522,7 @@ def main():
     ]
     all_scored.sort(key=lambda s: s["roi_pct"], reverse=True)
     print(f"\nTop Marketplace Offers (scanned {len(offers)}):")
-    for s in all_scored[:8]:
+    for s in all_scored[:12]:
         mark = "RENT" if any(r["offer_id"] == s["offer_id"] and r["mode"] == s["mode"] for r in rents) else "SKIP"
         print(f"  {mark:4s} [{s['mode']:9s}] {s['num_gpus']}x {s['gpu_name']:14s} true=${s['true_hr']:.3f}/hr ROI={s['roi_pct']:+6.1f}% rel={s['reliability2']*100:4.1f}% id={s['offer_id']} ({s['geo']})")
 
