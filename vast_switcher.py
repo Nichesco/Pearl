@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Vast.ai Pearl (PRL) auto-bidder, on-demand sniper, and kill-switch. Pure stdlib."""
 
+import concurrent.futures
 import json
 import os
 import re
@@ -52,7 +53,7 @@ def load_config():
         "stop_roi_pct": float(os.environ.get("VAST_STOP_ROI_PCT", "8.0")),
         "allow_bid": env_bool("VAST_ALLOW_BID", "true"),
         "allow_on_demand": env_bool("VAST_ALLOW_ON_DEMAND", "true"),
-        "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.002")),
+        "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.005")),
         "verified_only": env_bool("VAST_VERIFIED_ONLY", "true"),
         "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.98")),
         "min_cuda": float(os.environ.get("VAST_MIN_CUDA", "12.8")),
@@ -138,13 +139,15 @@ def list_instances(api_key):
     return rows
 
 
-def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, min_cuda, min_duration_sec):
+def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, min_cuda, min_duration_sec, disk_gb=10.0, api_key=None):
     base = {
+        "external": {"eq": False},
         "rentable": {"eq": True},
         "rented": {"eq": False},
         "reliability2": {"gte": min_reliability},
         "cuda_max_good": {"gte": min_cuda},
         "duration": {"gte": min_duration_sec},
+        "allocated_storage": disk_gb,
     }
     if verified_only:
         base["verified"] = {"eq": True}
@@ -157,20 +160,29 @@ def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, mi
         for gpus in GPU_SCAN_BUCKETS:
             queries.append(("on-demand", {**base, "gpu_name": {"in": gpus}, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 64}))
 
+    def _run(item):
+        mode, body = item
+        try:
+            resp = vast_request("POST", "/bundles/", api_key=api_key, payload=body)
+            return mode, (resp or {}).get("offers") or [], None
+        except Exception as e:
+            return mode, [], e
+
     seen = set()
     out = []
-    for mode, body in queries:
-        try:
-            resp = vast_request("POST", "/bundles/", payload=body)
-        except Exception as e:
-            print(f"[warn] Vast search ({mode}) failed: {e}", file=sys.stderr)
-            continue
-        for o in (resp or {}).get("offers") or []:
-            key = (o.get("id"), mode)
-            if key in seen:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        for mode, batch, err in pool.map(_run, queries):
+            if err is not None:
+                print(f"[warn] Vast search ({mode}) failed: {err}", file=sys.stderr)
                 continue
-            seen.add(key)
-            out.append((o, mode))
+            for o in batch:
+                if o.get("rented") is True:
+                    continue
+                key = (o.get("id"), mode)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((o, mode))
     return out
 
 
@@ -290,6 +302,19 @@ def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
     }
 
 
+def qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machines, cfg):
+    scored = []
+    for offer, mode in offers_with_mode:
+        c = score_offer(offer, mode, usd_per_100th_hr_gross, cfg)
+        if not c or c["roi_pct"] < cfg["start_roi_pct"]:
+            continue
+        if c["machine_id"] in bl or c["machine_id"] in active_machines:
+            continue
+        scored.append(c)
+    scored.sort(key=lambda c: (c["roi_pct"], c["reliability2"]), reverse=True)
+    return scored
+
+
 def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, blacklist, now, cfg):
     bl = {str(k): float(v) for k, v in (blacklist or {}).items() if float(v) > now}
     destroys = []
@@ -327,7 +352,7 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
 
         inst_hr = float(inst.get("dph_total") or 0)
         if actual != "running":
-            keeps.append({"id": iid, "label": label, "status": actual or "starting", "roi_pct": None, "daily_usd": inst_hr * 24.0})
+            keeps.append({"id": iid, "label": label, "machine_id": mid, "status": actual or "starting", "roi_pct": None, "daily_usd": inst_hr * 24.0})
             planned_daily_usd += inst_hr * 24.0
             active_count += 1
             if mid:
@@ -362,16 +387,7 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
             destroys.append({"id": r["id"], "label": r["label"], "machine_id": r["machine_id"], "reason": "over daily budget"})
 
     # Phase 3: score and select new offers
-    scored = []
-    for offer, mode in offers_with_mode:
-        c = score_offer(offer, mode, usd_per_100th_hr_gross, cfg)
-        if not c or c["roi_pct"] < cfg["start_roi_pct"]:
-            continue
-        if c["machine_id"] in bl or c["machine_id"] in active_machines:
-            continue
-        scored.append(c)
-
-    scored.sort(key=lambda c: (c["roi_pct"], c["reliability2"]), reverse=True)
+    scored = qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machines, cfg)
     rents = []
     rented_machines = set(active_machines)
     for c in scored:
@@ -536,6 +552,10 @@ def run_self_test():
     pp = build_create_payload(rp[0], cfg_p)
     assert "-peryn-" in pp["label"] and pp["env"]["MINER"] == "peryn" and pp["env"]["PC_ADDRESS"] == "prl1peryn" and pp["env"]["PC_POOL_USDT"] == "0xUSDT" and pp["env"]["PC_RUNTIME"] == "process"
 
+    # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id
+    q_all = qualifying_offers(offers, gross, bl, set(), cfg)
+    assert [q["offer_id"] for q in q_all] == [203, 204, 205]
+
     # Verify switcher.py benchmark lookup sanity
     assert match_gpu_ths("RTX 5090") == 435.0
     print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
@@ -576,6 +596,8 @@ def main():
         cfg["min_reliability"],
         cfg["min_cuda"],
         cfg["min_duration_sec"],
+        disk_gb=cfg["disk_gb"],
+        api_key=cfg["api_key"] or None,
     )
 
     destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
@@ -622,12 +644,33 @@ def main():
         except Exception as e:
             print(f"[err] DESTROY id={d['id']}: {e}", file=sys.stderr)
 
-    for r in rents:
+    active_machines = {k["machine_id"] for k in keeps if k.get("machine_id")}
+    active_count = len(keeps)
+    live_daily_usd = sum(k["daily_usd"] for k in keeps)
+    candidates = qualifying_offers(offers, usd_per_100th_hr, new_bl, active_machines, cfg)
+
+    for r in candidates:
+        if active_count >= cfg["max_instances"]:
+            break
+        if r["machine_id"] in active_machines:
+            continue
+        daily = (r["gpu_hr"] + r["disk_hr"]) * 24.0
+        if live_daily_usd + daily > cfg["max_daily_usd"]:
+            continue
         payload = build_create_payload(r, cfg)
         try:
             resp = vast_request("PUT", f"/asks/{r['offer_id']}/", api_key=cfg["api_key"], payload=payload)
+            if resp and resp.get("success") is False:
+                print(f"[err] RENT offer={r['offer_id']} -> {resp}", file=sys.stderr)
+                continue
             new_id = (resp or {}).get("new_contract")
             print(f"[ok] RENT offer={r['offer_id']} -> instance={new_id} ({r['mode']} {r['num_gpus']}x {r['gpu_name']} @ ${r['gpu_hr']:.3f}/hr, ROI={r['roi_pct']:+.1f}%)")
+            active_machines.add(r["machine_id"])
+            active_count += 1
+            live_daily_usd += daily
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:200]
+            print(f"[err] RENT offer={r['offer_id']} -> HTTP {e.code}: {detail}", file=sys.stderr)
         except Exception as e:
             print(f"[err] RENT offer={r['offer_id']}: {e}", file=sys.stderr)
 
