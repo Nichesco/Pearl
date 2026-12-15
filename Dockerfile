@@ -2,7 +2,7 @@ FROM nvidia/cuda:12.8.2-base-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl jq tar libgomp1 libstdc++6 ocl-icd-libopencl1 \
+      ca-certificates curl jq openssl tar libgomp1 libstdc++6 ocl-icd-libopencl1 \
     && mkdir -p /etc/OpenCL/vendors \
     && echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd \
     && rm -rf /var/lib/apt/lists/*
@@ -48,6 +48,14 @@ RUN mkdir -p /miner/nodara /miner/models \
     && tar -xzf /tmp/nodara.tar.gz --strip-components=1 -C /miner/nodara \
     && rm -f /tmp/nodara.tar.gz \
     && test -x /miner/nodara/bin/nodara-miner
+
+ARG PERYN_URL="https://node.peryn.ai/agent/v1/releases/0.5.30/pc-agent-linux-amd64"
+ARG PERYN_SHA256="b5f6fc0deb84d7625ef754ff5a946dc0fbe6f5a204a02c0c2aa93af25a310113"
+
+RUN curl -fsSL "$PERYN_URL" -o /miner/pc-agent \
+    && echo "${PERYN_SHA256}  /miner/pc-agent" | sha256sum -c - \
+    && chmod +x /miner/pc-agent \
+    && test -x /miner/pc-agent
 
 COPY entrypoint.sh /miner/entrypoint.sh
 RUN sed -i 's/\r$//' /miner/entrypoint.sh && chmod +x /miner/entrypoint.sh && bash -n /miner/entrypoint.sh

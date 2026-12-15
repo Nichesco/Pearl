@@ -39,5 +39,9 @@ jobs:
           LOW_START_ROI_PCT: ${{ vars.LOW_START_ROI_PCT || '2' }}
           LOW_STOP_ROI_PCT: ${{ vars.LOW_STOP_ROI_PCT || '0' }}
           FEE_PCT: ${{ vars.FEE_PCT || '2.0' }}
+          AUTO_PERYN_AT_PRL: ${{ vars.AUTO_PERYN_AT_PRL || '5.05' }}
+          PERYN_ADDRESS: ${{ vars.PERYN_ADDRESS || 'prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7' }}
+          PERYN_USDT: ${{ vars.PERYN_USDT || '0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
+          PERYN_FEE_PCT: ${{ vars.PERYN_FEE_PCT || '3.0' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.DRY_RUN || 'false' }}
         run: python3 switcher.py

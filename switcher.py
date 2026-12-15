@@ -197,6 +197,45 @@ def fetch_neb_usd_per_gh_hr_gross():
     raise RuntimeError("Failed to fetch live NEB network stats from all sources")
 
 
+def pearlhash_mined_prl(address, timeout=8):
+    """Return (total_mined_prl, confirmed_credits, pending_prl) on pearlhash.xyz, or (None, None, None) on error."""
+    if not address:
+        return None, None, None
+    try:
+        d = http_json(f"https://pearlhash.xyz/api/account/{address}", timeout=timeout) or {}
+        # Count positive epoch credits only so reaching the target stays sticky even after payout.
+        confirmed = sum(max(0.0, float(t.get("amount") or 0)) for t in (d.get("balance_transactions") or []))
+        pending = float(((d.get("pending_rewards") or {}).get("total_pending_prl")) or 0)
+        return confirmed + pending, confirmed, pending
+    except Exception:
+        return None, None, None
+
+
+def plan_peryn_migration(groups, source_pool_substr, peryn_address, peryn_usdt, peryn_fee_pct):
+    """Return list of (group_dict, new_env) for batch groups still on source_pool_substr."""
+    out = []
+    for g in groups:
+        if (g.get("priority") or "").lower() != "batch":
+            continue
+        container = g.get("container") or {}
+        env = container.get("environment_variables") or {}
+        if (env.get("MINER") or "").lower() == "peryn":
+            continue
+        if source_pool_substr not in (env.get("POOL") or ""):
+            continue
+        new_env = dict(env)
+        new_env.update({
+            "MINER": "peryn",
+            "POOL": "peryn.ai",
+            "WALLET": peryn_address,
+            "PC_ADDRESS": peryn_address,
+            "PC_POOL_USDT": peryn_usdt,
+            "FEE_PCT": f"{peryn_fee_pct:.1f}",
+        })
+        out.append((g, new_env))
+    return out
+
+
 def plan_rollout(groups, target_image):
     """Return list of (group_name, old_image) for Pearl miner groups needing an image update."""
     updates = []
@@ -639,6 +678,18 @@ def run_self_test():
     assert c_dual[0]["coin"] == "DUAL" and c_dual[0]["action"] == "START" and c_dual[0]["roi_pct"] > 35.0, c_dual
     assert [n for n, _ in plan_rollout(dual_groups, "ghcr.io/nichesco/pearl:new")] == ["dual5090batch"]
 
+    # 8. Peryn migration targets only batch groups on pearlhash.xyz, preserving HOURLY_COST/WORKER_PREFIX
+    mig_groups = [
+        {"name": "b4090", "priority": "batch", "container": {"environment_variables": {"MINER": "wildrig", "POOL": "pool.pearlhash.xyz:9000", "WALLET": "AE-0x1", "HOURLY_COST": "0.16", "WORKER_PREFIX": "4090"}}},
+        {"name": "l2070", "priority": "low", "container": {"environment_variables": {"MINER": "onezerominer", "POOL": "pool.pearlhash.xyz:9000", "WALLET": "AE-0x1"}}},
+        {"name": "b_done", "priority": "batch", "container": {"environment_variables": {"MINER": "peryn", "POOL": "peryn.ai", "WALLET": "prl1x"}}},
+    ]
+    migs = plan_peryn_migration(mig_groups, "pearlhash.xyz", "prl1peryn", "0xUSDT", 3.0)
+    assert len(migs) == 1 and migs[0][0]["name"] == "b4090"
+    me = migs[0][1]
+    assert me["MINER"] == "peryn" and me["PC_ADDRESS"] == "prl1peryn" and me["PC_POOL_USDT"] == "0xUSDT"
+    assert me["FEE_PCT"] == "3.0" and me["HOURLY_COST"] == "0.16" and me["WORKER_PREFIX"] == "4090"
+
     price, psrc = fetch_pearl_price_usd()
     net_h, rw, bt, nsrc = fetch_pearl_network()
     print(f"SELF-TEST PASSED | Live check: PEARL=${price:.4f} ({psrc}), net={net_h/1e18:.2f} EH/s ({nsrc})")
@@ -690,6 +741,42 @@ def main():
     headers = {"Salad-Api-Key": api_key}
     gpu_classes = (http_json(f"{SALAD_API}/organizations/{org}/gpu-classes", headers=headers) or {}).get("items", [])
     groups = (http_json(f"{SALAD_API}/organizations/{org}/projects/{project}/containers", headers=headers) or {}).get("items", [])
+
+    auto_peryn_at_prl = float(os.environ.get("AUTO_PERYN_AT_PRL", "5.05"))
+    track_wallet = os.environ.get("PEARLHASH_TRACK_WALLET", "AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip()
+    peryn_address = os.environ.get("PERYN_ADDRESS", "prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7").strip()
+    peryn_usdt = os.environ.get("PERYN_USDT", "0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip()
+    peryn_fee_pct = float(os.environ.get("PERYN_FEE_PCT", "3.0"))
+    migrations = plan_peryn_migration(groups, "pearlhash.xyz", peryn_address, peryn_usdt, peryn_fee_pct)
+    if auto_peryn_at_prl > 0 and migrations:
+        tot_prl, conf_prl, pend_prl = pearlhash_mined_prl(track_wallet)
+        if tot_prl is not None:
+            print(f"[peryn-watch] pearlhash.xyz mined={tot_prl:.4f} / {auto_peryn_at_prl:.2f} PRL (conf={conf_prl:.4f} pend={pend_prl:.4f})")
+            if tot_prl >= auto_peryn_at_prl:
+                if dry_run:
+                    print(f"[dry-run] WOULD migrate {len(migrations)} batch groups to Peryn USDT ({peryn_usdt})")
+                else:
+                    for g_mig, new_env in migrations:
+                        gname = g_mig["name"]
+                        was_active = (g_mig.get("current_state") or {}).get("status", "stopped") != "stopped"
+                        try:
+                            if was_active:
+                                http_json(f"{SALAD_API}/organizations/{org}/projects/{project}/containers/{gname}/stop", method="POST", headers=headers)
+                                time.sleep(1)
+                            http_json(
+                                f"{SALAD_API}/organizations/{org}/projects/{project}/containers/{gname}",
+                                method="PATCH",
+                                headers=headers,
+                                payload={"container": {"environment_variables": new_env}},
+                            )
+                            g_mig["container"]["environment_variables"] = new_env
+                            if was_active:
+                                http_json(f"{SALAD_API}/organizations/{org}/projects/{project}/containers/{gname}/start", method="POST", headers=headers)
+                            print(f"[ok] migrate {gname} -> peryn (usdt={peryn_usdt})")
+                        except Exception as e:
+                            print(f"[err] migrate {gname} -> peryn: {e}")
+                    print()
+
     avail_by_group = fetch_gpu_availability(groups, api_key, org)
 
     neb_usd_per_gh_hr_gross = None

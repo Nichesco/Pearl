@@ -48,7 +48,11 @@ jobs:
           VAST_POOL: ${{ vars.VAST_POOL || 'pool.pearlhash.xyz:9000' }}
           VAST_WALLET: ${{ vars.VAST_WALLET || 'AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
           VAST_FEE_PCT: ${{ vars.VAST_FEE_PCT || '0.0' }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.VAST_DRY_RUN || 'true' }}
+          VAST_AUTO_PERYN_AT_PRL: ${{ vars.VAST_AUTO_PERYN_AT_PRL || '5.05' }}
+          VAST_PERYN_ADDRESS: ${{ vars.VAST_PERYN_ADDRESS || 'prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7' }}
+          VAST_PERYN_USDT: ${{ vars.VAST_PERYN_USDT || '0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
+          VAST_PERYN_FEE_PCT: ${{ vars.VAST_PERYN_FEE_PCT || '3.0' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.VAST_DRY_RUN || 'false' }}
         run: |
           if [ -z "${VAST_API_KEY}" ] && [ "${DRY_RUN}" != "true" ]; then
             echo "VAST_API_KEY secret is not configured yet; skipping live run."

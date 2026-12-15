@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from switcher import fetch_pearl_network, fetch_pearl_price_usd, http_json, match_gpu_ths
+from switcher import fetch_pearl_network, fetch_pearl_price_usd, http_json, match_gpu_ths, pearlhash_mined_prl
 
 VAST_API = "https://console.vast.ai"
 
@@ -65,6 +65,11 @@ def load_config():
         "pool": os.environ.get("VAST_POOL", "pool.pearlhash.xyz:9000").strip(),
         "wallet": os.environ.get("VAST_WALLET", "AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
         "fee_pct": float(os.environ.get("VAST_FEE_PCT", "0.0")),
+        "pc_pool_usdt": os.environ.get("VAST_PC_POOL_USDT", "").strip(),
+        "auto_peryn_at_prl": float(os.environ.get("VAST_AUTO_PERYN_AT_PRL", "5.05")),
+        "peryn_address": os.environ.get("VAST_PERYN_ADDRESS", "prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7").strip(),
+        "peryn_usdt": os.environ.get("VAST_PERYN_USDT", "0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
+        "peryn_fee_pct": float(os.environ.get("VAST_PERYN_FEE_PCT", "3.0")),
         "label_prefix": os.environ.get("VAST_LABEL_PREFIX", "pearl-bot").strip(),
         "blacklist_file": os.environ.get("VAST_BLACKLIST_FILE", "vast_blacklist.json").strip(),
         "blacklist_ttl_hrs": float(os.environ.get("VAST_BLACKLIST_TTL_HRS", "24.0")),
@@ -200,16 +205,40 @@ def is_power_capped(gpu_name, gpu_max_power):
     return False
 
 
-def _is_blackwell_driver_too_old(gpu_name, driver_version, miner):
-    if miner != "onezerominer":
-        return False
-    if not any(t in (gpu_name or "").upper() for t in ("5090", "5080", "5070", "5060")):
-        return False
+def apply_peryn_cutoff(cfg, total_mined_prl):
+    if (
+        cfg["miner"] != "peryn"
+        and "pearlhash.xyz" in cfg["pool"]
+        and cfg["auto_peryn_at_prl"] > 0
+        and total_mined_prl is not None
+        and total_mined_prl >= cfg["auto_peryn_at_prl"]
+    ):
+        return {
+            **cfg,
+            "miner": "peryn",
+            "pool": "peryn.ai",
+            "wallet": cfg["peryn_address"],
+            "pc_pool_usdt": cfg["peryn_usdt"],
+            "fee_pct": cfg["peryn_fee_pct"],
+            "disk_gb": max(cfg["disk_gb"], 20.0),
+        }
+    return cfg
+
+
+def _driver_incompatible_for_miner(gpu_name, driver_version, miner):
+    is_blackwell = any(t in (gpu_name or "").upper() for t in ("5090", "5080", "5070", "5060", "B200"))
+    drv = str(driver_version or "").strip()
     try:
-        major = int(str(driver_version or "").split(".")[0])
-        return major < 580
+        major = int(drv.split(".")[0])
     except ValueError:
         return False
+    if miner == "onezerominer":
+        return is_blackwell and major < 580
+    if miner == "peryn":
+        if is_blackwell:
+            return drv == "580.126.09" or major < 580
+        return major < 550
+    return False
 
 
 def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
@@ -220,7 +249,7 @@ def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
         return None
     if is_power_capped(gpu_name, offer.get("gpu_max_power")):
         return None
-    if _is_blackwell_driver_too_old(gpu_name, offer.get("driver_version"), cfg["miner"]):
+    if _driver_incompatible_for_miner(gpu_name, offer.get("driver_version"), cfg["miner"]):
         return None
 
     if mode == "bid":
@@ -290,6 +319,10 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
                 bl[mid] = max(bl.get(mid, 0.0), now + ttl_hrs * 3600.0)
             reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
             destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": reason})
+            continue
+
+        if cfg["miner"] == "peryn" and "-peryn-" not in label:
+            destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": "migrating to Peryn USDT (>=5 PRL reached)"})
             continue
 
         inst_hr = float(inst.get("dph_total") or 0)
@@ -364,14 +397,23 @@ def build_create_payload(cand, cfg):
     min_ths = round(0.80 * cand["total_ths"], 1)
     min_margin = max(0.95, round(1.0 + cfg["stop_roi_pct"] / 100.0, 2))
 
-    body = {
-        "client_id": "me",
-        "image": cfg["image"],
-        "disk": cfg["disk_gb"],
-        "runtype": "args",
-        "cancel_unavail": True,
-        "label": f"{cfg['label_prefix']}-{cand['mode']}-{gpu_slug.lower()}",
-        "env": {
+    if cfg["miner"] == "peryn":
+        label = f"{cfg['label_prefix']}-peryn-{cand['mode']}-{gpu_slug.lower()}"
+        env = {
+            "MINER": "peryn",
+            "POOL": "peryn.ai",
+            "WALLET": cfg["wallet"],
+            "PC_ADDRESS": cfg["wallet"],
+            "PC_POOL_USDT": cfg.get("pc_pool_usdt", ""),
+            "PC_RUNTIME": "process",
+            "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
+            "WORKER_PREFIX": worker,
+            "FEE_PCT": f"{cfg['fee_pct']:.2f}",
+            "REJECT_5090D": "1",
+        }
+    else:
+        label = f"{cfg['label_prefix']}-{cand['mode']}-{gpu_slug.lower()}"
+        env = {
             "MINER": cfg["miner"],
             "POOL": cfg["pool"],
             "WALLET": cfg["wallet"],
@@ -382,7 +424,16 @@ def build_create_payload(cand, cfg):
             "FEE_PCT": f"{cfg['fee_pct']:.2f}",
             "WARMUP_SEC": "180",
             "REJECT_5090D": "1",
-        },
+        }
+
+    body = {
+        "client_id": "me",
+        "image": cfg["image"],
+        "disk": cfg["disk_gb"],
+        "runtype": "args",
+        "cancel_unavail": True,
+        "label": label,
+        "env": env,
     }
     if cand["mode"] == "bid":
         body["price"] = cand["gpu_hr"]
@@ -464,6 +515,27 @@ def run_self_test():
     p_od = build_create_payload({**rents2[0], "mode": "on-demand", "num_gpus": 2, "total_ths": 870.0}, cfg)
     assert "price" not in p_od and p_od["env"]["MIN_THS"] == "696.0"
 
+    # 7. Peryn cutoff, driver rules, migration destroy without blacklisting, and payload env
+    cfg_peryn_base = {
+        **cfg,
+        "pc_pool_usdt": "",
+        "auto_peryn_at_prl": 5.05,
+        "peryn_address": "prl1peryn",
+        "peryn_usdt": "0xUSDT",
+        "peryn_fee_pct": 3.0,
+    }
+    assert apply_peryn_cutoff(cfg_peryn_base, 4.99)["miner"] == "wildrig"
+    cfg_p = apply_peryn_cutoff(cfg_peryn_base, 5.05)
+    assert cfg_p["miner"] == "peryn" and cfg_p["fee_pct"] == 3.0 and cfg_p["disk_gb"] == 20.0
+    assert score_offer({**offer_bid, "driver_version": "580.126.09"}, "bid", gross, cfg_p) is None
+    assert score_offer({**offer_bid, "gpu_name": "RTX 4090", "driver_version": "545.23"}, "bid", gross, cfg_p) is None
+    assert score_offer({**offer_bid, "gpu_name": "RTX 4090", "driver_version": "550.90", "gpu_max_power": 450.0}, "bid", gross, cfg_p) is not None
+    old_inst = [{"id": 9, "label": "pearl-bot-bid-rtx5090", "actual_status": "running", "gpu_name": "RTX 5090", "num_gpus": 1, "machine_id": "m_keep", "dph_total": 0.185}]
+    dp, _, rp, bl_p, _ = plan_vast_actions(old_inst, [({**offer_bid, "id": 301, "machine_id": "m_keep", "driver_version": "580.178.04"}, "bid")], gross, {}, now, cfg_p)
+    assert [d["id"] for d in dp] == [9] and "m_keep" not in bl_p and [r["offer_id"] for r in rp] == [301]
+    pp = build_create_payload(rp[0], cfg_p)
+    assert "-peryn-" in pp["label"] and pp["env"]["MINER"] == "peryn" and pp["env"]["PC_ADDRESS"] == "prl1peryn" and pp["env"]["PC_POOL_USDT"] == "0xUSDT" and pp["env"]["PC_RUNTIME"] == "process"
+
     # Verify switcher.py benchmark lookup sanity
     assert match_gpu_ths("RTX 5090") == 435.0
     print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
@@ -480,6 +552,15 @@ def main():
 
     if not cfg["dry_run"] and not cfg["api_key"]:
         raise RuntimeError("VAST_API_KEY is required when DRY_RUN=false")
+
+    peryn_watch_line = None
+    if cfg["miner"] != "peryn" and "pearlhash.xyz" in cfg["pool"] and cfg["auto_peryn_at_prl"] > 0:
+        tot_prl, conf_prl, pend_prl = pearlhash_mined_prl(cfg["wallet"])
+        if tot_prl is not None:
+            peryn_watch_line = f"[peryn-watch] pearlhash.xyz mined={tot_prl:.4f} / {cfg['auto_peryn_at_prl']:.2f} PRL (conf={conf_prl:.4f} pend={pend_prl:.4f})"
+            cfg = apply_peryn_cutoff(cfg, tot_prl)
+            if cfg["miner"] == "peryn":
+                peryn_watch_line += f" -> SWITCHING TO PERYN USDT ({cfg['pc_pool_usdt']})"
 
     price_usd, price_src = fetch_pearl_price_usd()
     net_h, rw, bt, net_src = fetch_conservative_pearl_network()
@@ -504,7 +585,9 @@ def main():
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== Pearl Vast.ai Switcher ({mode_tag}) ===")
     print(f"Market : PEARL=${price_usd:.4f} ({price_src}) | Net={net_h/1e18:.2f} EH/s ({net_src}) | Gross=${usd_per_100th_hr:.4f}/hr per 100 TH/s")
-    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | FEE={cfg['fee_pct']:.1f}% | BL={len(new_bl)}")
+    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% | BL={len(new_bl)}")
+    if peryn_watch_line:
+        print(peryn_watch_line)
 
     if keeps or destroys:
         print("\nManaged Instances:")

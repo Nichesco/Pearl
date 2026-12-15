@@ -2,7 +2,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-if [ -z "${WALLET:-}" ] && [ "${MINER:-}" != "nodara" ]; then
+if [ -z "${WALLET:-}" ] && [ "${MINER:-}" != "nodara" ] && [ -z "${PC_ADDRESS:-}" ]; then
   echo "[error] WALLET environment variable is required."
   sleep 30
   exit 1
@@ -152,6 +152,35 @@ if [ "$MINER" = "nodara" ]; then
   echo "[boot] Starting miner=nodara -> pool=${NODARA_POOL} worker=${NODARA_WORKER}"
   /miner/nodara/bin/nodara-miner --models /miner/models --pool "$NODARA_POOL" --user "${NODARA_WALLET}.${NODARA_WORKER}"
   reallocate "nodara-miner exited (rc=$?)"
+fi
+
+if [ "$MINER" = "peryn" ]; then
+  PERYN_ADDR="${PC_ADDRESS:-$WALLET}"
+  [ -n "$PERYN_ADDR" ] || reallocate "Peryn requires PC_ADDRESS or WALLET"
+  DRIVER_MAJOR="${DRIVER%%.*}"
+  if echo "${GPU_NAME:-}" | grep -Eqi "5090|5080|5070|5060|Blackwell|B200"; then
+    if [ "${DRIVER:-}" = "580.126.09" ]; then
+      reallocate "NVIDIA driver 580.126.09 is blocked by Peryn on Blackwell"
+    fi
+    if [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && [ "$DRIVER_MAJOR" -lt 580 ]; then
+      reallocate "NVIDIA driver ${DRIVER} < 580 required by Peryn on Blackwell"
+    fi
+  elif [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && [ "$DRIVER_MAJOR" -lt 550 ]; then
+    reallocate "NVIDIA driver ${DRIVER} < 550 required by Peryn"
+  fi
+  mkdir -p /tmp/pc-agent
+  export PC_ENV="production"
+  export PC_CHANNEL="linux"
+  export PC_RUNTIME="process"
+  export PC_FLEET_ENV_FILE="none"
+  export AGENT_STATE_DIR="/tmp/pc-agent"
+  export PC_ADDRESS="$PERYN_ADDR"
+  export PC_MACHINE_LABEL="$WORKER"
+  export NVIDIA_DRIVER_CAPABILITIES="compute,utility"
+  if [ -n "${PC_POOL_USDT:-}" ]; then export PC_POOL_USDT; fi
+  echo "[boot] Starting miner=peryn -> pc_address=${PC_ADDRESS} usdt=${PC_POOL_USDT:-none} worker=${WORKER}"
+  /miner/pc-agent launch -- supervise
+  reallocate "pc-agent exited (rc=$?)"
 fi
 
 refresh_dynamic_min_ths
