@@ -1,0 +1,64 @@
+name: Vast.ai Pearl Profit Switcher
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (true = log decisions without renting/destroying)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vast-pearl-switcher
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Restore Vast machine blacklist
+        uses: actions/cache/restore@v4
+        with:
+          path: vast_blacklist.json
+          key: vast-blacklist-${{ github.run_id }}
+          restore-keys: vast-blacklist-
+
+      - name: Run Vast.ai ROI switcher
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          VAST_MAX_DAILY_USD: ${{ vars.VAST_MAX_DAILY_USD || '20' }}
+          VAST_MAX_INSTANCES: ${{ vars.VAST_MAX_INSTANCES || '4' }}
+          VAST_START_ROI_PCT: ${{ vars.VAST_START_ROI_PCT || '15' }}
+          VAST_STOP_ROI_PCT: ${{ vars.VAST_STOP_ROI_PCT || '8' }}
+          VAST_ALLOW_BID: ${{ vars.VAST_ALLOW_BID || 'true' }}
+          VAST_ALLOW_ON_DEMAND: ${{ vars.VAST_ALLOW_ON_DEMAND || 'true' }}
+          VAST_MINER: ${{ vars.VAST_MINER || 'wildrig' }}
+          VAST_POOL: ${{ vars.VAST_POOL || 'pool.pearlhash.xyz:9000' }}
+          VAST_WALLET: ${{ vars.VAST_WALLET || 'AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
+          VAST_FEE_PCT: ${{ vars.VAST_FEE_PCT || '0.0' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.VAST_DRY_RUN || 'true' }}
+        run: |
+          if [ -z "${VAST_API_KEY}" ] && [ "${DRY_RUN}" != "true" ]; then
+            echo "VAST_API_KEY secret is not configured yet; skipping live run."
+            exit 0
+          fi
+          python3 vast_switcher.py
+
+      - name: Save Vast machine blacklist
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: vast_blacklist.json
+          key: vast-blacklist-${{ github.run_id }}

@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Vast.ai Pearl (PRL) auto-bidder, on-demand sniper, and kill-switch. Pure stdlib."""
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from switcher import fetch_pearl_network, fetch_pearl_price_usd, http_json, match_gpu_ths
+
+VAST_API = "https://console.vast.ai"
+
+# Minimum acceptable gpu_max_power (W) to reject power-capped cards before renting.
+MIN_GPU_POWER_W = {
+    "RTX 5090": 480,
+    "RTX 4090": 380,
+    "RTX 5080": 300,
+    "RTX 4080": 270,
+    "RTX 5070 Ti": 250,
+    "RTX 4070 Ti Super": 240,
+    "RTX 4070 Ti": 240,
+    "RTX 3080 Ti": 290,
+    "RTX 2080 Ti": 210,
+}
+
+# Targeted per-GPU queries ensure cheap 5090/4090 offers aren't crowded out of Vast's 64-item page cap.
+TARGET_GPUS = [
+    "RTX 5090",
+    "RTX 4090",
+    "RTX 5070 Ti",
+    "RTX 4070 Ti SUPER",
+    "RTX 4070 Ti",
+    "RTX 4070",
+    "RTX 3080 Ti",
+]
+
+
+def env_bool(name, default):
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_config():
+    return {
+        "api_key": os.environ.get("VAST_API_KEY", "").strip(),
+        "dry_run": env_bool("DRY_RUN", "true"),
+        "max_daily_usd": float(os.environ.get("VAST_MAX_DAILY_USD", "20.0")),
+        "max_instances": int(os.environ.get("VAST_MAX_INSTANCES", "4")),
+        "start_roi_pct": float(os.environ.get("VAST_START_ROI_PCT", "15.0")),
+        "stop_roi_pct": float(os.environ.get("VAST_STOP_ROI_PCT", "8.0")),
+        "allow_bid": env_bool("VAST_ALLOW_BID", "true"),
+        "allow_on_demand": env_bool("VAST_ALLOW_ON_DEMAND", "true"),
+        "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.002")),
+        "verified_only": env_bool("VAST_VERIFIED_ONLY", "true"),
+        "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.98")),
+        "min_cuda": float(os.environ.get("VAST_MIN_CUDA", "12.8")),
+        "min_duration_sec": float(os.environ.get("VAST_MIN_DURATION_SEC", "3600")),
+        "disk_gb": float(os.environ.get("VAST_DISK_GB", "10.0")),
+        "est_image_gb": float(os.environ.get("VAST_EST_IMAGE_GB", "1.2")),
+        "amortize_hrs": float(os.environ.get("VAST_AMORTIZE_HRS", "6.0")),
+        "image": os.environ.get("VAST_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
+        "miner": os.environ.get("VAST_MINER", "wildrig").strip().lower(),
+        "pool": os.environ.get("VAST_POOL", "pool.pearlhash.xyz:9000").strip(),
+        "wallet": os.environ.get("VAST_WALLET", "AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
+        "fee_pct": float(os.environ.get("VAST_FEE_PCT", "0.0")),
+        "label_prefix": os.environ.get("VAST_LABEL_PREFIX", "pearl-bot").strip(),
+        "blacklist_file": os.environ.get("VAST_BLACKLIST_FILE", "vast_blacklist.json").strip(),
+        "blacklist_ttl_hrs": float(os.environ.get("VAST_BLACKLIST_TTL_HRS", "24.0")),
+        "outbid_cooldown_hrs": float(os.environ.get("VAST_OUTBID_COOLDOWN_HRS", "1.0")),
+    }
+
+
+def fetch_conservative_pearl_network():
+    net_h, rw, bt, src = fetch_pearl_network()
+    try:
+        info = http_json("https://pearlhash.xyz/api/chain-info", timeout=6)
+        chain_h = float((info or {}).get("networkhashps") or 0)
+        if chain_h >= 1e17 and chain_h > net_h:
+            return chain_h, rw, bt, f"{src}+chain"
+    except Exception:
+        pass
+    return net_h, rw, bt, src
+
+
+def vast_request(method, subpath, api_key=None, query_args=None, payload=None, timeout=20, retries=3):
+    if not re.match(r"^/api/v\d+/", subpath):
+        subpath = "/api/v0" + subpath
+    url = VAST_API + subpath
+    if query_args:
+        qs = "&".join(
+            f"{k}={urllib.parse.quote_plus(v if isinstance(v, str) else json.dumps(v))}"
+            for k, v in query_args.items()
+        )
+        url = f"{url}?{qs}"
+    headers = {"Accept": "application/json", "User-Agent": "pearl-vast-switcher/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif method.upper() == "DELETE":
+        data = b"{}"
+        headers["Content-Type"] = "application/json"
+
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=data, method=method.upper(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == retries - 1:
+                raise
+        time.sleep(2 * (attempt + 1))
+
+
+def list_instances(api_key):
+    rows = []
+    params = {"select_filters": {}, "order_by": [{"col": "id", "dir": "asc"}], "limit": 25}
+    while True:
+        data = vast_request("GET", "/api/v1/instances/", api_key=api_key, query_args=params)
+        rows.extend((data or {}).get("instances") or [])
+        token = (data or {}).get("next_token")
+        if not token:
+            break
+        params["after_token"] = token
+    return rows
+
+
+def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, min_cuda, min_duration_sec):
+    base = {
+        "rentable": {"eq": True},
+        "rented": {"eq": False},
+        "reliability2": {"gte": min_reliability},
+        "cuda_max_good": {"gte": min_cuda},
+        "duration": {"gte": min_duration_sec},
+    }
+    if verified_only:
+        base["verified"] = {"eq": True}
+
+    queries = []
+    if allow_bid:
+        queries.append(("bid", {**base, "order": [["min_bid", "asc"]], "type": "bid", "limit": 64}))
+        for gpu in TARGET_GPUS:
+            queries.append(("bid", {**base, "gpu_name": {"eq": gpu}, "order": [["min_bid", "asc"]], "type": "bid", "limit": 20}))
+    if allow_on_demand:
+        queries.append(("on-demand", {**base, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 64}))
+        for gpu in ("RTX 5090", "RTX 4090"):
+            queries.append(("on-demand", {**base, "gpu_name": {"eq": gpu}, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 20}))
+
+    seen = set()
+    out = []
+    for mode, body in queries:
+        try:
+            resp = vast_request("POST", "/bundles/", payload=body)
+        except Exception as e:
+            print(f"[warn] Vast search ({mode}) failed: {e}", file=sys.stderr)
+            continue
+        for o in (resp or {}).get("offers") or []:
+            key = (o.get("id"), mode)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((o, mode))
+    return out
+
+
+def load_blacklist(path, now):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): float(v) for k, v in raw.items() if float(v) > now}
+    except Exception:
+        return {}
+
+
+def save_blacklist(path, bl, now):
+    clean = {str(k): float(v) for k, v in bl.items() if float(v) > now}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2, sort_keys=True)
+
+
+def is_power_capped(gpu_name, gpu_max_power):
+    try:
+        pwr = float(gpu_max_power or 0)
+    except (TypeError, ValueError):
+        return False
+    if pwr <= 0:
+        return False
+    low = (gpu_name or "").lower()
+    for pat in sorted(MIN_GPU_POWER_W, key=len, reverse=True):
+        if pat.lower() in low:
+            return pwr < MIN_GPU_POWER_W[pat]
+    return False
+
+
+def _is_blackwell_driver_too_old(gpu_name, driver_version, miner):
+    if miner != "onezerominer":
+        return False
+    if not any(t in (gpu_name or "").upper() for t in ("5090", "5080", "5070", "5060")):
+        return False
+    try:
+        major = int(str(driver_version or "").split(".")[0])
+        return major < 580
+    except ValueError:
+        return False
+
+
+def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
+    gpu_name = offer.get("gpu_name") or ""
+    num_gpus = int(offer.get("num_gpus") or 1)
+    ths_per_gpu = match_gpu_ths(gpu_name)
+    if not ths_per_gpu or num_gpus < 1:
+        return None
+    if is_power_capped(gpu_name, offer.get("gpu_max_power")):
+        return None
+    if _is_blackwell_driver_too_old(gpu_name, offer.get("driver_version"), cfg["miner"]):
+        return None
+
+    if mode == "bid":
+        base = float(offer.get("min_bid") or 0)
+        if base <= 0:
+            return None
+        gpu_hr = round(base + cfg["bid_buffer_usd"], 4)
+    else:
+        gpu_hr = float(offer.get("dph_base") or offer.get("dph_total") or 0)
+        if gpu_hr <= 0:
+            return None
+
+    storage_cost = float(offer.get("storage_cost") or 0.20)
+    disk_hr = storage_cost * cfg["disk_gb"] / 720.0
+    inet_down = float(offer.get("inet_down_cost") or 0.005)
+    bw_hr = (inet_down * cfg["est_image_gb"]) / max(cfg["amortize_hrs"], 0.5)
+    true_hr = gpu_hr + disk_hr + bw_hr
+
+    total_ths = ths_per_gpu * num_gpus
+    rev_hr = (total_ths / 100.0) * usd_per_100th_hr_gross * (1.0 - cfg["fee_pct"] / 100.0)
+    roi_pct = (rev_hr / true_hr - 1.0) * 100.0
+    return {
+        "offer_id": offer.get("id"),
+        "machine_id": str(offer.get("machine_id") or ""),
+        "mode": mode,
+        "gpu_name": gpu_name,
+        "num_gpus": num_gpus,
+        "ths_per_gpu": ths_per_gpu,
+        "total_ths": total_ths,
+        "gpu_hr": gpu_hr,
+        "disk_hr": disk_hr,
+        "bw_hr": bw_hr,
+        "true_hr": true_hr,
+        "rev_hr": rev_hr,
+        "roi_pct": roi_pct,
+        "reliability2": float(offer.get("reliability2") or 0),
+        "geo": offer.get("geolocation") or "?",
+    }
+
+
+def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, blacklist, now, cfg):
+    bl = {str(k): float(v) for k, v in (blacklist or {}).items() if float(v) > now}
+    destroys = []
+    keeps = []
+    healthy_running = []
+    active_machines = set()
+    active_count = 0
+    planned_daily_usd = 0.0
+
+    for inst in instances:
+        label = inst.get("label") or ""
+        if not label.startswith(cfg["label_prefix"]):
+            continue
+        iid = inst.get("id")
+        mid = str(inst.get("machine_id") or "")
+        actual = (inst.get("actual_status") or "").lower()
+        cur_state = (inst.get("cur_state") or "").lower()
+        start_ts = float(inst.get("start_date") or now)
+        age_sec = max(0.0, now - start_ts)
+
+        is_dead = actual in ("exited", "stopped", "offline", "error") or cur_state in ("stopped", "exited")
+        is_stuck = actual not in ("running",) and age_sec > 600
+        if is_dead or is_stuck:
+            is_crash = actual in ("exited", "error") or is_stuck
+            ttl_hrs = cfg["blacklist_ttl_hrs"] if is_crash else cfg["outbid_cooldown_hrs"]
+            if mid:
+                bl[mid] = max(bl.get(mid, 0.0), now + ttl_hrs * 3600.0)
+            reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
+            destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": reason})
+            continue
+
+        inst_hr = float(inst.get("dph_total") or 0)
+        if actual != "running":
+            keeps.append({"id": iid, "label": label, "status": actual or "starting", "roi_pct": None, "daily_usd": inst_hr * 24.0})
+            planned_daily_usd += inst_hr * 24.0
+            active_count += 1
+            if mid:
+                active_machines.add(mid)
+            continue
+
+        gpu_name = inst.get("gpu_name") or ""
+        num_gpus = int(inst.get("num_gpus") or 1)
+        ths = match_gpu_ths(gpu_name)
+        if not ths or inst_hr <= 0:
+            destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": "unknown GPU/cost"})
+            continue
+
+        rev_hr = (ths * num_gpus / 100.0) * usd_per_100th_hr_gross * (1.0 - cfg["fee_pct"] / 100.0)
+        roi_pct = (rev_hr / inst_hr - 1.0) * 100.0
+        if roi_pct < cfg["stop_roi_pct"]:
+            destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": f"ROI {roi_pct:+.1f}% < stop {cfg['stop_roi_pct']:.1f}%"})
+            continue
+
+        healthy_running.append({"id": iid, "label": label, "machine_id": mid, "status": "running", "roi_pct": roi_pct, "daily_usd": inst_hr * 24.0})
+
+    # Phase 2: enforce daily spend cap, keeping highest-ROI instances first
+    healthy_running.sort(key=lambda r: r["roi_pct"], reverse=True)
+    for r in healthy_running:
+        if planned_daily_usd + r["daily_usd"] <= cfg["max_daily_usd"]:
+            planned_daily_usd += r["daily_usd"]
+            active_count += 1
+            if r["machine_id"]:
+                active_machines.add(r["machine_id"])
+            keeps.append(r)
+        else:
+            destroys.append({"id": r["id"], "label": r["label"], "machine_id": r["machine_id"], "reason": "over daily budget"})
+
+    # Phase 3: score and select new offers
+    scored = []
+    for offer, mode in offers_with_mode:
+        c = score_offer(offer, mode, usd_per_100th_hr_gross, cfg)
+        if not c or c["roi_pct"] < cfg["start_roi_pct"]:
+            continue
+        if c["machine_id"] in bl or c["machine_id"] in active_machines:
+            continue
+        scored.append(c)
+
+    scored.sort(key=lambda c: (c["roi_pct"], c["reliability2"]), reverse=True)
+    rents = []
+    rented_machines = set(active_machines)
+    for c in scored:
+        if active_count >= cfg["max_instances"]:
+            break
+        if c["machine_id"] in rented_machines:
+            continue
+        daily = (c["gpu_hr"] + c["disk_hr"]) * 24.0
+        if planned_daily_usd + daily > cfg["max_daily_usd"]:
+            continue
+        rents.append(c)
+        rented_machines.add(c["machine_id"])
+        planned_daily_usd += daily
+        active_count += 1
+
+    return destroys, keeps, rents, bl, planned_daily_usd
+
+
+def build_create_payload(cand, cfg):
+    gpu_slug = re.sub(r"[^A-Za-z0-9]+", "", cand["gpu_name"]).upper()
+    worker = f"VAST-{cand['num_gpus']}X{gpu_slug}"[:32]
+    hourly_cost = round(cand["gpu_hr"] + cand["disk_hr"], 4)
+    min_ths = round(0.80 * cand["total_ths"], 1)
+    min_margin = max(0.95, round(1.0 + cfg["stop_roi_pct"] / 100.0, 2))
+
+    body = {
+        "client_id": "me",
+        "image": cfg["image"],
+        "disk": cfg["disk_gb"],
+        "runtype": "args",
+        "cancel_unavail": True,
+        "label": f"{cfg['label_prefix']}-{cand['mode']}-{gpu_slug.lower()}",
+        "env": {
+            "MINER": cfg["miner"],
+            "POOL": cfg["pool"],
+            "WALLET": cfg["wallet"],
+            "WORKER_PREFIX": worker,
+            "MIN_THS": f"{min_ths}",
+            "HOURLY_COST": f"{hourly_cost:.4f}",
+            "MIN_MARGIN": f"{min_margin:.2f}",
+            "FEE_PCT": f"{cfg['fee_pct']:.2f}",
+            "WARMUP_SEC": "180",
+            "REJECT_5090D": "1",
+        },
+    }
+    if cand["mode"] == "bid":
+        body["price"] = cand["gpu_hr"]
+    return body
+
+
+def run_self_test():
+    now = 1_800_000_000.0
+    cfg = {
+        "label_prefix": "pearl-bot",
+        "max_daily_usd": 20.0,
+        "max_instances": 3,
+        "start_roi_pct": 15.0,
+        "stop_roi_pct": 8.0,
+        "bid_buffer_usd": 0.002,
+        "disk_gb": 10.0,
+        "est_image_gb": 1.2,
+        "amortize_hrs": 6.0,
+        "miner": "wildrig",
+        "pool": "pool.pearlhash.xyz:9000",
+        "wallet": "AE-0xTEST",
+        "fee_pct": 0.0,
+        "image": "ghcr.io/nichesco/pearl:latest",
+        "blacklist_ttl_hrs": 24.0,
+        "outbid_cooldown_hrs": 1.0,
+    }
+    gross = 0.065  # $0.065/hr per 100 TH/s -> RTX 5090 (435 TH/s) = $0.28275/hr
+
+    # 1. Cost math: disk_hr = 0.20*10/720, bw_hr = 0.004*1.2/6, bid adds buffer
+    offer_bid = {
+        "id": 101, "machine_id": "m1", "gpu_name": "RTX 5090", "num_gpus": 1,
+        "min_bid": 0.180, "dph_base": 0.250, "storage_cost": 0.20,
+        "inet_down_cost": 0.004, "gpu_max_power": 575.0, "reliability2": 0.99,
+    }
+    sb = score_offer(offer_bid, "bid", gross, cfg)
+    assert sb and abs(sb["gpu_hr"] - 0.182) < 1e-6
+    assert abs(sb["disk_hr"] - (2.0 / 720.0)) < 1e-6
+    assert abs(sb["bw_hr"] - (0.004 * 1.2 / 6.0)) < 1e-6
+    so = score_offer(offer_bid, "on-demand", gross, cfg)
+    assert so and abs(so["gpu_hr"] - 0.250) < 1e-6
+
+    # 2. Power-cap rejection
+    capped = {**offer_bid, "id": 102, "machine_id": "m_cap", "gpu_max_power": 350.0}
+    assert score_offer(capped, "bid", gross, cfg) is None
+    assert not is_power_capped("RTX 5090", 575.0)
+
+    # 3-5. Instance audit: non-managed untouched, exited blacklisted 24h, stopped cooled 1h, low-ROI & over-budget destroyed
+    instances = [
+        {"id": 1, "label": "my-personal-box", "actual_status": "exited", "machine_id": "m_personal", "dph_total": 0.5},
+        {"id": 2, "label": "pearl-bot-bid-rtx5090", "actual_status": "exited", "machine_id": "m_crash", "start_date": now - 100, "dph_total": 0.19},
+        {"id": 3, "label": "pearl-bot-bid-rtx5090", "actual_status": "stopped", "machine_id": "m_outbid", "start_date": now - 100, "dph_total": 0.19},
+        {"id": 4, "label": "pearl-bot-bid-rtx5090", "actual_status": "running", "gpu_name": "RTX 5090", "num_gpus": 1, "machine_id": "m_low", "dph_total": 0.275},
+        {"id": 5, "label": "pearl-bot-bid-rtx5090", "actual_status": "running", "gpu_name": "RTX 5090", "num_gpus": 1, "machine_id": "m_good1", "dph_total": 0.185},
+        {"id": 6, "label": "pearl-bot-bid-rtx4090", "actual_status": "running", "gpu_name": "RTX 4090", "num_gpus": 1, "machine_id": "m_good2", "dph_total": 0.185},
+        {"id": 7, "label": "pearl-bot-on-demand-rtx5090", "actual_status": "running", "gpu_name": "RTX 5090", "num_gpus": 2, "machine_id": "m_good3", "dph_total": 0.450},
+    ]
+    offers = [
+        ({**offer_bid, "id": 201, "machine_id": "m_crash"}, "bid"),
+        ({**offer_bid, "id": 202, "machine_id": "m_outbid"}, "bid"),
+        ({**offer_bid, "id": 203, "machine_id": "m_good1"}, "bid"),
+        ({**offer_bid, "id": 204, "machine_id": "m_new", "min_bid": 0.190}, "bid"),
+        ({**offer_bid, "id": 205, "machine_id": "m_new", "min_bid": 0.195}, "bid"),
+    ]
+    cfg_cap = {**cfg, "max_daily_usd": 17.0, "max_instances": 4}
+    destroys, keeps, rents, bl, spend = plan_vast_actions(instances, offers, gross, {}, now, cfg_cap)
+    d_ids = {d["id"] for d in destroys}
+    assert 1 not in d_ids, "non-managed instance must never be touched"
+    assert {2, 3, 4, 6}.issubset(d_ids), f"expected crashed/outbid/low/over-budget destroyed, got {d_ids}"
+    assert bl.get("m_crash", 0) >= now + 23 * 3600
+    assert now + 3500 <= bl.get("m_outbid", 0) <= now + 3700
+    assert spend <= 17.0 + 1e-6
+
+    # 6. Renting picks m_new at most once and formats bid vs on-demand payloads cleanly
+    cfg_rent = {**cfg, "max_daily_usd": 20.0, "max_instances": 4}
+    _, _, rents2, _, _ = plan_vast_actions([], offers, gross, bl, now, cfg_rent)
+    assert [r["offer_id"] for r in rents2] == [203, 204], f"expected best offers on m_good1 and m_new, got {rents2}"
+    p_bid = build_create_payload(rents2[0], cfg)
+    assert p_bid["runtype"] == "args" and "price" in p_bid and p_bid["env"]["MIN_THS"] == "348.0"
+    p_od = build_create_payload({**rents2[0], "mode": "on-demand", "num_gpus": 2, "total_ths": 870.0}, cfg)
+    assert "price" not in p_od and p_od["env"]["MIN_THS"] == "696.0"
+
+    # Verify switcher.py benchmark lookup sanity
+    assert match_gpu_ths("RTX 5090") == 435.0
+    print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
+
+
+def main():
+    if "--self-test" in sys.argv:
+        run_self_test()
+        return
+
+    cfg = load_config()
+    if "--dry-run" in sys.argv:
+        cfg["dry_run"] = True
+
+    if not cfg["dry_run"] and not cfg["api_key"]:
+        raise RuntimeError("VAST_API_KEY is required when DRY_RUN=false")
+
+    price_usd, price_src = fetch_pearl_price_usd()
+    net_h, rw, bt, net_src = fetch_conservative_pearl_network()
+    usd_per_100th_hr = ((3600.0 / bt) * rw) / (net_h / 1e14) * price_usd
+
+    now = time.time()
+    bl = load_blacklist(cfg["blacklist_file"], now)
+    instances = list_instances(cfg["api_key"]) if cfg["api_key"] else []
+    offers = search_offers(
+        cfg["allow_bid"],
+        cfg["allow_on_demand"],
+        cfg["verified_only"],
+        cfg["min_reliability"],
+        cfg["min_cuda"],
+        cfg["min_duration_sec"],
+    )
+
+    destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
+        instances, offers, usd_per_100th_hr, bl, now, cfg
+    )
+
+    mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
+    print(f"=== Pearl Vast.ai Switcher ({mode_tag}) ===")
+    print(f"Market : PEARL=${price_usd:.4f} ({price_src}) | Net={net_h/1e18:.2f} EH/s ({net_src}) | Gross=${usd_per_100th_hr:.4f}/hr per 100 TH/s")
+    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | FEE={cfg['fee_pct']:.1f}% | BL={len(new_bl)}")
+
+    if keeps or destroys:
+        print("\nManaged Instances:")
+        for k in keeps:
+            rs = f"{k['roi_pct']:+5.1f}%" if k["roi_pct"] is not None else "  init"
+            print(f"  KEEP    id={k['id']} {k['label']:28s} {k['status']:10s} ${k['daily_usd']:5.2f}/d ROI={rs}")
+        for d in destroys:
+            print(f"  DESTROY id={d['id']} {d['label']:28s} ({d['reason']})")
+
+    # Show top 8 scored offers overall for visibility, plus planned RENT actions
+    all_scored = [
+        s for o, m in offers
+        for s in [score_offer(o, m, usd_per_100th_hr, cfg)]
+        if s and s["machine_id"] not in new_bl
+    ]
+    all_scored.sort(key=lambda s: s["roi_pct"], reverse=True)
+    print(f"\nTop Marketplace Offers (scanned {len(offers)}):")
+    for s in all_scored[:8]:
+        mark = "RENT" if any(r["offer_id"] == s["offer_id"] and r["mode"] == s["mode"] for r in rents) else "SKIP"
+        print(f"  {mark:4s} [{s['mode']:9s}] {s['num_gpus']}x {s['gpu_name']:14s} true=${s['true_hr']:.3f}/hr ROI={s['roi_pct']:+6.1f}% rel={s['reliability2']*100:4.1f}% id={s['offer_id']} ({s['geo']})")
+
+    print(f"\nPlanned daily spend: ${planned_daily:.2f} / ${cfg['max_daily_usd']:.2f} | Actions: destroy={len(destroys)} rent={len(rents)}")
+
+    if cfg["dry_run"]:
+        print("[dry-run] No Vast.ai instances created or destroyed.")
+        return
+
+    for d in destroys:
+        try:
+            vast_request("DELETE", f"/instances/{d['id']}/", api_key=cfg["api_key"])
+            print(f"[ok] DESTROY id={d['id']} ({d['reason']})")
+        except Exception as e:
+            print(f"[err] DESTROY id={d['id']}: {e}", file=sys.stderr)
+
+    for r in rents:
+        payload = build_create_payload(r, cfg)
+        try:
+            resp = vast_request("PUT", f"/asks/{r['offer_id']}/", api_key=cfg["api_key"], payload=payload)
+            new_id = (resp or {}).get("new_contract")
+            print(f"[ok] RENT offer={r['offer_id']} -> instance={new_id} ({r['mode']} {r['num_gpus']}x {r['gpu_name']} @ ${r['gpu_hr']:.3f}/hr, ROI={r['roi_pct']:+.1f}%)")
+        except Exception as e:
+            print(f"[err] RENT offer={r['offer_id']}: {e}", file=sys.stderr)
+
+    save_blacklist(cfg["blacklist_file"], new_bl, now)
+
+
+if __name__ == "__main__":
+    main()
