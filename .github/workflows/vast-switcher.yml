@@ -39,7 +39,7 @@ jobs:
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
           VAST_MAX_DAILY_USD: ${{ vars.VAST_MAX_DAILY_USD || '200' }}
-          VAST_MAX_INSTANCES: ${{ vars.VAST_MAX_INSTANCES || '4' }}
+          VAST_MAX_INSTANCES: ${{ vars.VAST_MAX_INSTANCES || '50' }}
           VAST_START_ROI_PCT: ${{ vars.VAST_START_ROI_PCT || '15' }}
           VAST_STOP_ROI_PCT: ${{ vars.VAST_STOP_ROI_PCT || '8' }}
           VAST_ALLOW_BID: ${{ vars.VAST_ALLOW_BID || 'true' }}
