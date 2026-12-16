@@ -44,7 +44,7 @@ def load_config():
     return {
         "api_key": os.environ.get("VAST_API_KEY", "").strip(),
         "dry_run": env_bool("DRY_RUN", "true"),
-        "max_daily_usd": float(os.environ.get("VAST_MAX_DAILY_USD", "20.0")),
+        "max_daily_usd": float(os.environ.get("VAST_MAX_DAILY_USD", "200.0")),
         "max_instances": int(os.environ.get("VAST_MAX_INSTANCES", "4")),
         "start_roi_pct": float(os.environ.get("VAST_START_ROI_PCT", "15.0")),
         "stop_roi_pct": float(os.environ.get("VAST_STOP_ROI_PCT", "8.0")),

@@ -716,7 +716,7 @@ def main():
         print("[info] SALAD_API_KEY secret is not set yet — skipping run cleanly.")
         return
 
-    max_daily_usd = float(os.environ.get("MAX_DAILY_USD", "20.0"))
+    max_daily_usd = float(os.environ.get("MAX_DAILY_USD", "200.0"))
     start_roi_pct = float(os.environ.get("START_ROI_PCT", "10.0"))
     stop_roi_pct = float(os.environ.get("STOP_ROI_PCT", "5.0"))
     low_start_roi_pct = float(os.environ.get("LOW_START_ROI_PCT", "2.0"))

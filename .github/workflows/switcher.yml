@@ -33,7 +33,7 @@ jobs:
           SALAD_API_KEY: ${{ secrets.SALAD_API_KEY }}
           SALAD_ORG: ${{ vars.SALAD_ORG || 'pearl123s' }}
           SALAD_PROJECT: ${{ vars.SALAD_PROJECT || 'pearl-test-4090' }}
-          MAX_DAILY_USD: ${{ vars.MAX_DAILY_USD || '20' }}
+          MAX_DAILY_USD: ${{ vars.MAX_DAILY_USD || '200' }}
           START_ROI_PCT: ${{ vars.START_ROI_PCT || '10' }}
           STOP_ROI_PCT: ${{ vars.STOP_ROI_PCT || '5' }}
           LOW_START_ROI_PCT: ${{ vars.LOW_START_ROI_PCT || '2' }}
