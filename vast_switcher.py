@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Vast.ai Pearl (PRL) auto-bidder, on-demand sniper, and kill-switch. Pure stdlib."""
 
-import concurrent.futures
 import json
 import os
 import re
@@ -28,14 +27,12 @@ MIN_GPU_POWER_W = {
     "RTX 2080 Ti": 210,
 }
 
-# Price-tier buckets cover every benchmarked desktop RTX model in both bid and on-demand
-# without high-end cards being crowded out of Vast's 64-offer page cap (10 queries total).
-GPU_SCAN_BUCKETS = [
-    ["RTX 5090"],
-    ["RTX 4090"],
-    ["RTX 5080", "RTX 4080", "RTX 4080S", "RTX 5070 Ti", "RTX 4070 Ti SUPER", "RTX 4070 Ti S", "RTX 4070 Ti", "RTX 3090 Ti", "RTX 3090"],
-    ["RTX 4070S", "RTX 4070", "RTX 5070", "RTX 3080 Ti", "RTX 3080", "RTX 2080 Ti"],
-    ["RTX 3070 Ti", "RTX 3070", "RTX 4060 Ti", "RTX 5060 Ti", "RTX 5060", "RTX 4060", "RTX 3060 Ti", "RTX 3060", "RTX 2080", "RTX 2070", "RTX 2060"],
+# All 27 benchmarked desktop RTX models scanned in <=2 queries (<=20 rows/run) to stay within Vast's 20k/day row quota.
+ALL_TARGET_GPUS = [
+    "RTX 5090", "RTX 4090",
+    "RTX 5080", "RTX 4080", "RTX 4080S", "RTX 5070 Ti", "RTX 4070 Ti SUPER", "RTX 4070 Ti S", "RTX 4070 Ti", "RTX 3090 Ti", "RTX 3090",
+    "RTX 4070S", "RTX 4070", "RTX 5070", "RTX 3080 Ti", "RTX 3080", "RTX 2080 Ti",
+    "RTX 3070 Ti", "RTX 3070", "RTX 4060 Ti", "RTX 5060 Ti", "RTX 5060", "RTX 4060", "RTX 3060 Ti", "RTX 3060", "RTX 2080", "RTX 2070", "RTX 2060",
 ]
 
 
@@ -53,6 +50,8 @@ def load_config():
         "stop_roi_pct": float(os.environ.get("VAST_STOP_ROI_PCT", "8.0")),
         "allow_bid": env_bool("VAST_ALLOW_BID", "true"),
         "allow_on_demand": env_bool("VAST_ALLOW_ON_DEMAND", "true"),
+        "bid_limit": int(os.environ.get("VAST_BID_LIMIT", "15")),
+        "od_limit": int(os.environ.get("VAST_OD_LIMIT", "5")),
         "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.005")),
         "verified_only": env_bool("VAST_VERIFIED_ONLY", "true"),
         "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.98")),
@@ -118,6 +117,10 @@ def vast_request(method, subpath, api_key=None, query_args=None, payload=None, t
                 body = resp.read().decode("utf-8", errors="replace").strip()
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                err_body = e.read().decode("utf-8", errors="replace")
+                if "search_quota_exceeded" in err_body:
+                    raise RuntimeError("search_quota_exceeded: Vast daily search row quota exhausted") from e
             if e.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
                 raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
@@ -139,7 +142,19 @@ def list_instances(api_key):
     return rows
 
 
-def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, min_cuda, min_duration_sec, disk_gb=10.0, api_key=None):
+def search_offers(
+    allow_bid,
+    allow_on_demand,
+    verified_only,
+    min_reliability,
+    min_cuda,
+    min_duration_sec,
+    disk_gb=10.0,
+    max_hr=None,
+    bid_limit=15,
+    od_limit=5,
+    api_key=None,
+):
     base = {
         "external": {"eq": False},
         "rentable": {"eq": True},
@@ -148,41 +163,45 @@ def search_offers(allow_bid, allow_on_demand, verified_only, min_reliability, mi
         "cuda_max_good": {"gte": min_cuda},
         "duration": {"gte": min_duration_sec},
         "allocated_storage": disk_gb,
+        "gpu_name": {"in": ALL_TARGET_GPUS},
+        "order": [["dlperf_per_dphtotal", "desc"]],
     }
     if verified_only:
         base["verified"] = {"eq": True}
 
     queries = []
-    if allow_bid:
-        for gpus in GPU_SCAN_BUCKETS:
-            queries.append(("bid", {**base, "gpu_name": {"in": gpus}, "order": [["min_bid", "asc"]], "type": "bid", "limit": 64}))
-    if allow_on_demand:
-        for gpus in GPU_SCAN_BUCKETS:
-            queries.append(("on-demand", {**base, "gpu_name": {"in": gpus}, "order": [["dph_total", "asc"]], "type": "on-demand", "limit": 64}))
-
-    def _run(item):
-        mode, body = item
-        try:
-            resp = vast_request("POST", "/bundles/", api_key=api_key, payload=body)
-            return mode, (resp or {}).get("offers") or [], None
-        except Exception as e:
-            return mode, [], e
+    if allow_bid and bid_limit > 0:
+        q_bid = {**base, "type": "bid", "limit": bid_limit}
+        if max_hr is not None and max_hr > 0:
+            q_bid["min_bid"] = {"lte": round(max_hr, 4)}
+        queries.append(("bid", q_bid))
+    if allow_on_demand and od_limit > 0:
+        q_od = {**base, "type": "on-demand", "limit": od_limit}
+        if max_hr is not None and max_hr > 0:
+            q_od["dph_total"] = {"lte": round(max_hr, 4)}
+        queries.append(("on-demand", q_od))
 
     seen = set()
     out = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        for mode, batch, err in pool.map(_run, queries):
-            if err is not None:
-                print(f"[warn] Vast search ({mode}) failed: {err}", file=sys.stderr)
+    for mode, body in queries:
+        try:
+            resp = vast_request("POST", "/bundles/", api_key=api_key, payload=body)
+        except RuntimeError as e:
+            if "search_quota_exceeded" in str(e):
+                raise
+            print(f"[warn] Vast search ({mode}) failed: {e}", file=sys.stderr)
+            continue
+        except Exception as e:
+            print(f"[warn] Vast search ({mode}) failed: {e}", file=sys.stderr)
+            continue
+        for o in (resp or {}).get("offers") or []:
+            if o.get("rented") is True:
                 continue
-            for o in batch:
-                if o.get("rented") is True:
-                    continue
-                key = (o.get("id"), mode)
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append((o, mode))
+            key = (o.get("id"), mode)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((o, mode))
     return out
 
 
@@ -552,9 +571,11 @@ def run_self_test():
     pp = build_create_payload(rp[0], cfg_p)
     assert "-peryn-" in pp["label"] and pp["env"]["MINER"] == "peryn" and pp["env"]["PC_ADDRESS"] == "prl1peryn" and pp["env"]["PC_POOL_USDT"] == "0xUSDT" and pp["env"]["PC_RUNTIME"] == "process"
 
-    # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id
+    # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id & ALL_TARGET_GPUS covers key models
     q_all = qualifying_offers(offers, gross, bl, set(), cfg)
     assert [q["offer_id"] for q in q_all] == [203, 204, 205]
+    for model in ("RTX 5090", "RTX 4090", "RTX 3080 Ti", "RTX 3060 Ti"):
+        assert model in ALL_TARGET_GPUS
 
     # Verify switcher.py benchmark lookup sanity
     assert match_gpu_ths("RTX 5090") == 435.0
@@ -589,20 +610,36 @@ def main():
     now = time.time()
     bl = load_blacklist(cfg["blacklist_file"], now)
     instances = list_instances(cfg["api_key"]) if cfg["api_key"] else []
-    offers = search_offers(
-        cfg["allow_bid"],
-        cfg["allow_on_demand"],
-        cfg["verified_only"],
-        cfg["min_reliability"],
-        cfg["min_cuda"],
-        cfg["min_duration_sec"],
-        disk_gb=cfg["disk_gb"],
-        api_key=cfg["api_key"] or None,
+    destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
+        instances, [], usd_per_100th_hr, bl, now, cfg
     )
 
-    destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
-        instances, offers, usd_per_100th_hr, bl, now, cfg
-    )
+    offers = []
+    rem_daily = cfg["max_daily_usd"] - planned_daily
+    if len(keeps) < cfg["max_instances"] and rem_daily >= 0.50:
+        try:
+            offers = search_offers(
+                cfg["allow_bid"],
+                cfg["allow_on_demand"],
+                cfg["verified_only"],
+                cfg["min_reliability"],
+                cfg["min_cuda"],
+                cfg["min_duration_sec"],
+                disk_gb=cfg["disk_gb"],
+                max_hr=rem_daily / 24.0,
+                bid_limit=cfg["bid_limit"],
+                od_limit=cfg["od_limit"],
+                api_key=cfg["api_key"] or None,
+            )
+        except RuntimeError as e:
+            if "search_quota_exceeded" in str(e):
+                print("[warn] Vast daily search quota exhausted — existing instances still audited, skipping new rents until reset.")
+            else:
+                raise
+    if offers:
+        destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
+            instances, offers, usd_per_100th_hr, bl, now, cfg
+        )
 
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== Pearl Vast.ai Switcher ({mode_tag}) ===")
