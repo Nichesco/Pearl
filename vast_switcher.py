@@ -53,7 +53,7 @@ def load_config():
         "bid_limit": int(os.environ.get("VAST_BID_LIMIT", "15")),
         "od_limit": int(os.environ.get("VAST_OD_LIMIT", "5")),
         "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.005")),
-        "verified_only": env_bool("VAST_VERIFIED_ONLY", "true"),
+        "verified_only": env_bool("VAST_VERIFIED_ONLY", "false"),
         "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.98")),
         "min_cuda": float(os.environ.get("VAST_MIN_CUDA", "12.8")),
         "min_duration_sec": float(os.environ.get("VAST_MIN_DURATION_SEC", "3600")),
@@ -582,7 +582,9 @@ def run_self_test():
     for model in ("RTX 5090", "RTX 4090", "RTX 3080 Ti", "RTX 3060 Ti"):
         assert model in ALL_TARGET_GPUS
 
-    # Verify switcher.py benchmark lookup sanity
+    # Verify default verified_only=False and switcher.py benchmark lookup sanity
+    if "VAST_VERIFIED_ONLY" not in os.environ:
+        assert load_config()["verified_only"] is False
     assert match_gpu_ths("RTX 5090") == 435.0
     print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
 
@@ -649,7 +651,7 @@ def main():
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== Pearl Vast.ai Switcher ({mode_tag}) ===")
     print(f"Market : PEARL=${price_usd:.4f} ({price_src}) | Net={net_h/1e18:.2f} EH/s ({net_src}) | Gross=${usd_per_100th_hr:.4f}/hr per 100 TH/s")
-    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% | BL={len(new_bl)}")
+    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% VER={'only' if cfg['verified_only'] else 'all'} | BL={len(new_bl)}")
     if peryn_watch_line:
         print(peryn_watch_line)
 

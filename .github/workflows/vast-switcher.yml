@@ -44,6 +44,7 @@ jobs:
           VAST_STOP_ROI_PCT: ${{ vars.VAST_STOP_ROI_PCT || '8' }}
           VAST_ALLOW_BID: ${{ vars.VAST_ALLOW_BID || 'true' }}
           VAST_ALLOW_ON_DEMAND: ${{ vars.VAST_ALLOW_ON_DEMAND || 'true' }}
+          VAST_VERIFIED_ONLY: ${{ vars.VAST_VERIFIED_ONLY || 'false' }}
           VAST_MINER: ${{ vars.VAST_MINER || 'wildrig' }}
           VAST_POOL: ${{ vars.VAST_POOL || 'pool.pearlhash.xyz:9000' }}
           VAST_WALLET: ${{ vars.VAST_WALLET || 'AE-0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
