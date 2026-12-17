@@ -19,12 +19,41 @@ MIN_GPU_POWER_W = {
     "RTX 5090": 480,
     "RTX 4090": 380,
     "RTX 5080": 300,
+    "RTX 4080S": 270,
     "RTX 4080": 270,
     "RTX 5070 Ti": 250,
     "RTX 4070 Ti Super": 240,
     "RTX 4070 Ti": 240,
+    "RTX 3090": 280,
     "RTX 3080 Ti": 290,
+    "RTX 3080": 260,
+    "RTX 5070": 200,
+    "RTX 4070S": 180,
+    "RTX 4070": 170,
+    "RTX 3070": 180,
+    "RTX 3060 Ti": 160,
+    "RTX 5060 Ti": 140,
     "RTX 2080 Ti": 210,
+}
+
+# Minimum acceptable per-GPU dlperf (~55% of verified medians) to catch severely throttled/broken cards.
+MIN_GPU_DLPERF = {
+    "RTX 5090": 100.0,
+    "RTX 4090": 55.0,
+    "RTX 5070 Ti": 45.0,
+    "RTX 5080": 40.0,
+    "RTX 4080S": 30.0,
+    "RTX 4080": 35.0,
+    "RTX 5070": 30.0,
+    "RTX 3090": 25.0,
+    "RTX 4070 Ti": 22.0,
+    "RTX 3080 Ti": 18.0,
+    "RTX 4070": 18.0,
+    "RTX 5060 Ti": 16.0,
+    "RTX 3080": 15.0,
+    "RTX 3070": 10.0,
+    "RTX 3060 Ti": 10.0,
+    "RTX 2080 Ti": 6.0,
 }
 
 # All 27 benchmarked desktop RTX models scanned in <=2 queries (<=20 rows/run) to stay within Vast's 20k/day row quota.
@@ -222,18 +251,70 @@ def save_blacklist(path, bl, now):
         json.dump(clean, f, indent=2, sort_keys=True)
 
 
-def is_power_capped(gpu_name, gpu_max_power):
+def is_power_capped(gpu_name, gpu_max_power, verified=True):
     try:
         pwr = float(gpu_max_power or 0)
     except (TypeError, ValueError):
-        return False
+        pwr = 0.0
     if pwr <= 0:
-        return False
+        return not verified
     low = (gpu_name or "").lower()
     for pat in sorted(MIN_GPU_POWER_W, key=len, reverse=True):
         if pat.lower() in low:
             return pwr < MIN_GPU_POWER_W[pat]
     return False
+
+
+def is_low_dlperf(gpu_name, dlperf, num_gpus=1):
+    try:
+        dl = float(dlperf or 0)
+    except (TypeError, ValueError):
+        return False
+    if dl <= 0 or num_gpus < 1:
+        return False
+    per_gpu = dl / num_gpus
+    low = (gpu_name or "").lower()
+    for pat in sorted(MIN_GPU_DLPERF, key=len, reverse=True):
+        if pat.lower() in low:
+            return per_gpu < MIN_GPU_DLPERF[pat]
+    return False
+
+
+def extract_watchdog_alert(log_text):
+    marker = "[watchdog] Reallocating node:"
+    for line in reversed((log_text or "").splitlines()):
+        if marker in line:
+            reason = line.split(marker, 1)[1].strip()
+            return (reason or "triggered")[:120]
+    return None
+
+
+def fetch_instance_logs(instance_id, api_key, tail=200):
+    try:
+        resp = vast_request(
+            "PUT",
+            f"/instances/request_logs/{instance_id}/",
+            api_key=api_key,
+            payload={"tail": str(tail), "filter": ""},
+            timeout=10,
+            retries=1,
+        )
+        url = (resp or {}).get("result_url") or ""
+        if not url:
+            return ""
+        for delay in (1.5, 1.5):
+            time.sleep(delay)
+            req = urllib.request.Request(url, headers={"User-Agent": "pearl-vast-switcher/1.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    return r.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404):
+                    continue
+                return ""
+    except Exception:
+        return ""
+    return ""
 
 
 def apply_peryn_cutoff(cfg, total_mined_prl):
@@ -278,7 +359,10 @@ def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
     ths_per_gpu = match_gpu_ths(gpu_name)
     if not ths_per_gpu or num_gpus < 1:
         return None
-    if is_power_capped(gpu_name, offer.get("gpu_max_power")):
+    is_verified = (offer.get("verification") or "verified").lower() == "verified"
+    if is_power_capped(gpu_name, offer.get("gpu_max_power"), verified=is_verified):
+        return None
+    if is_low_dlperf(gpu_name, offer.get("dlperf"), num_gpus):
         return None
     if _driver_incompatible_for_miner(gpu_name, offer.get("driver_version"), cfg["miner"]):
         return None
@@ -334,7 +418,7 @@ def qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machi
     return scored
 
 
-def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, blacklist, now, cfg):
+def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, blacklist, now, cfg, watchdog_alerts=None):
     bl = {str(k): float(v) for k, v in (blacklist or {}).items() if float(v) > now}
     destroys = []
     keeps = []
@@ -363,6 +447,13 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
                 bl[mid] = max(bl.get(mid, 0.0), now + ttl_hrs * 3600.0)
             reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
             destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": reason})
+            continue
+
+        alert = (watchdog_alerts or {}).get(iid)
+        if alert:
+            if mid:
+                bl[mid] = max(bl.get(mid, 0.0), now + cfg["blacklist_ttl_hrs"] * 3600.0)
+            destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": f"watchdog: {alert} (cooldown {cfg['blacklist_ttl_hrs']:.0f}h)"})
             continue
 
         if cfg["miner"] == "peryn" and "-peryn-" not in label:
@@ -514,10 +605,19 @@ def run_self_test():
     so = score_offer(offer_bid, "on-demand", gross, cfg)
     assert so and abs(so["gpu_hr"] - 0.250) < 1e-6
 
-    # 2. Power-cap rejection
+    # 2. Power-cap & dlperf rejection
     capped = {**offer_bid, "id": 102, "machine_id": "m_cap", "gpu_max_power": 350.0}
     assert score_offer(capped, "bid", gross, cfg) is None
     assert not is_power_capped("RTX 5090", 575.0)
+    assert is_power_capped("RTX 3080 Ti", 160.0)
+    assert is_power_capped("RTX 3080 Ti", None, verified=False)
+    assert not is_power_capped("RTX 3080 Ti", None, verified=True)
+    assert is_low_dlperf("RTX 5090", 51.6, 1)
+    assert not is_low_dlperf("RTX 5090", 324.0, 2)
+    assert is_low_dlperf("RTX 4090", 26.0, 1)
+    assert not is_low_dlperf("RTX 3080 Ti", 33.0, 1)
+    assert extract_watchdog_alert("[boot] ok\n[watchdog] Reallocating node: Sustained low hashrate: 54.30 TH/s < 102.50 TH/s\n") == "Sustained low hashrate: 54.30 TH/s < 102.50 TH/s"
+    assert extract_watchdog_alert("[boot] ok\n[watchdog] miner=peryn raw_hr=435e12\n") is None
 
     # 3-5. Instance audit: non-managed untouched, exited blacklisted 24h, stopped cooled 1h, low-ROI & over-budget destroyed
     instances = [
@@ -582,6 +682,12 @@ def run_self_test():
     for model in ("RTX 5090", "RTX 4090", "RTX 3080 Ti", "RTX 3060 Ti"):
         assert model in ALL_TARGET_GPUS
 
+    # 9. Watchdog log alert destroys running instance & blacklists machine for 24h
+    wd_destroys, _, _, wd_bl, _ = plan_vast_actions(
+        [instances[4]], [], gross, {}, now, cfg, watchdog_alerts={5: "Sustained low hashrate"}
+    )
+    assert [d["id"] for d in wd_destroys] == [5] and wd_bl.get("m_good1", 0) >= now + 23 * 3600
+
     # Verify defaults (verified_only=False, <=15 rows/run, direct Peryn) and benchmark lookup sanity
     if "VAST_VERIFIED_ONLY" not in os.environ:
         assert load_config()["verified_only"] is False
@@ -621,8 +727,29 @@ def main():
     now = time.time()
     bl = load_blacklist(cfg["blacklist_file"], now)
     instances = list_instances(cfg["api_key"]) if cfg["api_key"] else []
+    watchdog_alerts = {}
+    if cfg["api_key"]:
+        checked = 0
+        for inst in instances:
+            if checked >= 8:
+                break
+            label = inst.get("label") or ""
+            if not label.startswith(cfg["label_prefix"]):
+                continue
+            if (inst.get("actual_status") or "").lower() != "running":
+                continue
+            if now - float(inst.get("start_date") or now) < 240:
+                continue
+            iid = inst.get("id")
+            if iid is None:
+                continue
+            checked += 1
+            alert = extract_watchdog_alert(fetch_instance_logs(iid, cfg["api_key"]))
+            if alert:
+                watchdog_alerts[iid] = alert
+
     destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
-        instances, [], usd_per_100th_hr, bl, now, cfg
+        instances, [], usd_per_100th_hr, bl, now, cfg, watchdog_alerts=watchdog_alerts
     )
 
     offers = []
@@ -649,7 +776,7 @@ def main():
                 raise
     if offers:
         destroys, keeps, rents, new_bl, planned_daily = plan_vast_actions(
-            instances, offers, usd_per_100th_hr, bl, now, cfg
+            instances, offers, usd_per_100th_hr, bl, now, cfg, watchdog_alerts=watchdog_alerts
         )
 
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"

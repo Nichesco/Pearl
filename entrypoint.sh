@@ -46,7 +46,7 @@ reallocate() {
   echo "[watchdog] Reallocating node: ${reason}"
   local payload
   payload=$(jq -nc --arg r "$reason" '{reason: $r}')
-  curl -fsS -X POST \
+  curl -fsS --max-time 5 -X POST \
     -H "Metadata: true" \
     -H "Content-Type: application/json" \
     --noproxy "*" \
