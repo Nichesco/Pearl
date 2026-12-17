@@ -443,7 +443,11 @@ def build_create_payload(cand, cfg):
             "PC_RUNTIME": "process",
             "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
             "WORKER_PREFIX": worker,
+            "MIN_THS": f"{min_ths}",
+            "HOURLY_COST": f"{hourly_cost:.4f}",
+            "MIN_MARGIN": f"{min_margin:.2f}",
             "FEE_PCT": f"{cfg['fee_pct']:.2f}",
+            "WARMUP_SEC": "180",
             "REJECT_5090D": "1",
         }
     else:
@@ -570,6 +574,7 @@ def run_self_test():
     assert [d["id"] for d in dp] == [9] and "m_keep" not in bl_p and [r["offer_id"] for r in rp] == [301]
     pp = build_create_payload(rp[0], cfg_p)
     assert "-peryn-" in pp["label"] and pp["env"]["MINER"] == "peryn" and pp["env"]["PC_ADDRESS"] == "prl1peryn" and pp["env"]["PC_POOL_USDT"] == "0xUSDT" and pp["env"]["PC_RUNTIME"] == "process"
+    assert pp["env"]["MIN_THS"] == "348.0" and pp["env"]["MIN_MARGIN"] == "1.08" and pp["env"]["WARMUP_SEC"] == "180" and float(pp["env"]["HOURLY_COST"]) > 0
 
     # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id & ALL_TARGET_GPUS covers key models
     q_all = qualifying_offers(offers, gross, bl, set(), cfg)

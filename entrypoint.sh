@@ -18,7 +18,7 @@ fi
 PASS="${PASS:-x}"
 MIN_THS="${MIN_THS:-0}"
 HOURLY_COST="${HOURLY_COST:-0}"
-MIN_MARGIN="${MIN_MARGIN:-1.10}"
+MIN_MARGIN="${MIN_MARGIN:-1.05}"
 NEB_POOL="${NEB_POOL:-}"
 NEB_WALLET="${NEB_WALLET:-}"
 DUAL_NEB=0
@@ -30,6 +30,8 @@ if [ -z "${FEE_PCT:-}" ]; then
     FEE_PCT="1.0"
   elif [ "$MINER" = "srbminer" ]; then
     FEE_PCT="1.85"
+  elif [ "$MINER" = "peryn" ]; then
+    FEE_PCT="3.0"
   else
     FEE_PCT="2.0"
   fi
@@ -168,19 +170,6 @@ if [ "$MINER" = "peryn" ]; then
   elif [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && [ "$DRIVER_MAJOR" -lt 550 ]; then
     reallocate "NVIDIA driver ${DRIVER} < 550 required by Peryn"
   fi
-  mkdir -p /tmp/pc-agent
-  export PC_ENV="production"
-  export PC_CHANNEL="linux"
-  export PC_RUNTIME="process"
-  export PC_FLEET_ENV_FILE="none"
-  export AGENT_STATE_DIR="/tmp/pc-agent"
-  export PC_ADDRESS="$PERYN_ADDR"
-  export PC_MACHINE_LABEL="$WORKER"
-  export NVIDIA_DRIVER_CAPABILITIES="compute,utility"
-  if [ -n "${PC_POOL_USDT:-}" ]; then export PC_POOL_USDT; fi
-  echo "[boot] Starting miner=peryn -> pc_address=${PC_ADDRESS} usdt=${PC_POOL_USDT:-none} worker=${WORKER}"
-  /miner/pc-agent launch -- supervise
-  reallocate "pc-agent exited (rc=$?)"
 fi
 
 refresh_dynamic_min_ths
@@ -245,8 +234,22 @@ elif [ "$MINER" = "srbminer" ]; then
       --api-port 3001 &
     MINER_PID=$!
   fi
+elif [ "$MINER" = "peryn" ]; then
+  mkdir -p /tmp/pc-agent
+  export PC_ENV="production"
+  export PC_CHANNEL="linux"
+  export PC_RUNTIME="process"
+  export PC_FLEET_ENV_FILE="none"
+  export AGENT_STATE_DIR="/tmp/pc-agent"
+  export PC_ADDRESS="$PERYN_ADDR"
+  export PC_MACHINE_LABEL="$WORKER"
+  export NVIDIA_DRIVER_CAPABILITIES="compute,utility"
+  if [ -n "${PC_POOL_USDT:-}" ]; then export PC_POOL_USDT; fi
+  echo "[boot] Peryn config: pc_address=${PC_ADDRESS} usdt=${PC_POOL_USDT:-none}"
+  /miner/pc-agent launch -- supervise &
+  MINER_PID=$!
 else
-  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer', 'wildrig', or 'srbminer'."
+  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer', 'wildrig', 'srbminer', or 'peryn'."
   sleep 30
   exit 1
 fi
@@ -264,6 +267,7 @@ done
 
 ZERO_STREAK=0
 LOW_STREAK=0
+BOOT_STREAK=0
 TICKS=0
 while true; do
   if ! kill -0 "$MINER_PID" 2>/dev/null; then
@@ -276,31 +280,70 @@ while true; do
   fi
   TICKS=$((TICKS + 1))
 
-  API_JSON=$(curl -fsS --max-time 5 --noproxy "*" http://127.0.0.1:3001/ 2>/dev/null || echo "{}")
-  if [ "$DUAL_NEB" -eq 1 ]; then
-    # SRBMiner Job Mode 3 runs neb_tess (slot 0) OR pearlhash (slot 1) depending on active NEB block type
-    NEB_HR=$(echo "$API_JSON" | jq -r '(.algorithms[0].hashrate.gpu.total? // (if (.algorithms[0].hashrate.total? | type) == "number" then .algorithms[0].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
-    PRL_HR=$(echo "$API_JSON" | jq -r '(.algorithms[1].hashrate.gpu.total? // (if (.algorithms[1].hashrate.total? | type) == "number" then .algorithms[1].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
-    NEB_GHS=$(awk -v h="${NEB_HR:-0}" 'BEGIN { printf "%.3f", (h + 0) / 1e9 }')
-    PRL_THS=$(awk -v h="${PRL_HR:-0}" 'BEGIN { printf "%.2f", (h + 0) / 1e12 }')
-    echo "[watchdog] miner=srbminer-dual neb=${NEB_GHS} GH/s | pearl=${PRL_THS} TH/s"
-    IS_ZERO=$(awk -v n="${NEB_HR:-0}" -v p="${PRL_HR:-0}" 'BEGIN { print ((n + 0) <= 1000 && (p + 0) <= 1e10) ? 1 : 0 }')
-    if [ "$IS_ZERO" -eq 1 ]; then
-      ZERO_STREAK=$((ZERO_STREAK + 1))
-      if [ "$ZERO_STREAK" -ge 3 ]; then
-        kill "$MINER_PID" 2>/dev/null || true
-        reallocate "Dead/firewalled dual node: 0 H/s on both NEB and PRL for 3 checks"
-      fi
-    else
-      ZERO_STREAK=0
+  if [ "$MINER" = "peryn" ]; then
+    PERYN_ST=""
+    if [ -f /tmp/pc-agent/fleet/status.json ]; then
+      PERYN_ST="/tmp/pc-agent/fleet/status.json"
+    elif [ -f /tmp/pc-agent/status.json ]; then
+      PERYN_ST="/tmp/pc-agent/status.json"
     fi
-    sleep 60
-    continue
-  fi
 
-  RAW_HR=$(echo "$API_JSON" \
-    | jq -r '(.algos[0].total_hashrate? // .algorithms[0].hashrate.gpu.total? // .total_hashrate? // .hashrate.total[0]? // .hashrate.total[1]? // .hashrate.total[2]? // 0)' 2>/dev/null || echo "0")
-  RAW_HR="${RAW_HR:-0}"
+    PERYN_DRV_ERR=""
+    PERYN_BOOTING="0"
+    PERYN_PORTS=""
+    if [ -n "$PERYN_ST" ]; then
+      PERYN_DRV_ERR=$(jq -r '.driver_problem // empty | "\(.found // "?") < \(.needed // "?")"' "$PERYN_ST" 2>/dev/null || true)
+      if [ -n "$PERYN_DRV_ERR" ]; then
+        kill "$MINER_PID" 2>/dev/null || true
+        reallocate "Peryn driver rejected: ${PERYN_DRV_ERR}"
+      fi
+      PERYN_BOOTING=$(jq -r '[.gpus[]? | select(.phase == "downloading" or .phase == "verifying" or .phase == "starting")] | length' "$PERYN_ST" 2>/dev/null || echo "0")
+      PERYN_PORTS=$(jq -r '[.gpus[]?.api_port | numbers | select(. > 0)] | unique | .[]' "$PERYN_ST" 2>/dev/null || true)
+    fi
+
+    RAW_HR="0"
+    for port in $PERYN_PORTS; do
+      if [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -gt 0 ]; then
+        p_hr=$(curl -fsS --max-time 3 --noproxy "*" "http://127.0.0.1:${port}/" 2>/dev/null \
+          | jq -r '([.devices[]?.macs_per_s | numbers] | add) // 0' 2>/dev/null || echo "0")
+        RAW_HR=$(awk -v a="$RAW_HR" -v b="${p_hr:-0}" 'BEGIN { printf "%.0f", (a + 0) + (b + 0) }')
+      fi
+    done
+
+    if [[ "${PERYN_BOOTING:-0}" =~ ^[0-9]+$ ]] && [ "${PERYN_BOOTING:-0}" -gt 0 ] && [ "$BOOT_STREAK" -lt 3 ]; then
+      BOOT_STREAK=$((BOOT_STREAK + 1))
+      THS=$(awk -v hr="$RAW_HR" 'BEGIN { printf "%.2f", (hr + 0) / 1e12 }')
+      echo "[watchdog] miner=peryn booting (${BOOT_STREAK}/3, pending=${PERYN_BOOTING}, ~${THS} TH/s) — waiting"
+      sleep 60
+      continue
+    fi
+  else
+    API_JSON=$(curl -fsS --max-time 5 --noproxy "*" http://127.0.0.1:3001/ 2>/dev/null || echo "{}")
+    if [ "$DUAL_NEB" -eq 1 ]; then
+      # SRBMiner Job Mode 3 runs neb_tess (slot 0) OR pearlhash (slot 1) depending on active NEB block type
+      NEB_HR=$(echo "$API_JSON" | jq -r '(.algorithms[0].hashrate.gpu.total? // (if (.algorithms[0].hashrate.total? | type) == "number" then .algorithms[0].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
+      PRL_HR=$(echo "$API_JSON" | jq -r '(.algorithms[1].hashrate.gpu.total? // (if (.algorithms[1].hashrate.total? | type) == "number" then .algorithms[1].hashrate.total else 0 end) // 0)' 2>/dev/null || echo "0")
+      NEB_GHS=$(awk -v h="${NEB_HR:-0}" 'BEGIN { printf "%.3f", (h + 0) / 1e9 }')
+      PRL_THS=$(awk -v h="${PRL_HR:-0}" 'BEGIN { printf "%.2f", (h + 0) / 1e12 }')
+      echo "[watchdog] miner=srbminer-dual neb=${NEB_GHS} GH/s | pearl=${PRL_THS} TH/s"
+      IS_ZERO=$(awk -v n="${NEB_HR:-0}" -v p="${PRL_HR:-0}" 'BEGIN { print ((n + 0) <= 1000 && (p + 0) <= 1e10) ? 1 : 0 }')
+      if [ "$IS_ZERO" -eq 1 ]; then
+        ZERO_STREAK=$((ZERO_STREAK + 1))
+        if [ "$ZERO_STREAK" -ge 3 ]; then
+          kill "$MINER_PID" 2>/dev/null || true
+          reallocate "Dead/firewalled dual node: 0 H/s on both NEB and PRL for 3 checks"
+        fi
+      else
+        ZERO_STREAK=0
+      fi
+      sleep 60
+      continue
+    fi
+
+    RAW_HR=$(echo "$API_JSON" \
+      | jq -r '(.algos[0].total_hashrate? // .algorithms[0].hashrate.gpu.total? // .total_hashrate? // .hashrate.total[0]? // .hashrate.total[1]? // .hashrate.total[2]? // 0)' 2>/dev/null || echo "0")
+    RAW_HR="${RAW_HR:-0}"
+  fi
 
   THS=$(awk -v hr="$RAW_HR" 'BEGIN { printf "%.2f", (hr + 0) / 1e12 }')
   EFF_MIN=$(awk -v s="$MIN_THS" -v d="$DYN_MIN_THS" 'BEGIN { printf "%.2f", (d + 0 > s + 0) ? d + 0 : s + 0 }')
