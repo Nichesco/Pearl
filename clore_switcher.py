@@ -155,7 +155,8 @@ def score_server(server, mode, usd_per_100th_hr_gross, cfg):
     }
 
 
-def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg):
+def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg, now=None):
+    now = time.time() if now is None else float(now)
     server_by_id = {int(s["id"]): s for s in (servers or []) if s.get("id") is not None}
     cancels = []
     keeps = []
@@ -168,16 +169,22 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
             continue
         oid = o.get("id")
         sid = o.get("si") or o.get("server_id") or o.get("renting_server")
-        otype = (o.get("type") or "spot").lower()
+        is_spot = bool(o["spot"]) if "spot" in o else ((o.get("type") or "spot").lower() == "spot")
+        otype = "spot" if is_spot else "on-demand"
         status = (o.get("status") or "").lower()
         price_day = float(o.get("price") or 0)
+        age_sec = max(0.0, now - float(o.get("ct") or now))
 
-        if o.get("expired") or status in ("cancelled", "expired", "failed", "paused"):
+        if o.get("expired") or status in ("cancelled", "expired", "failed"):
             cancels.append({"id": oid, "server_id": sid, "reason": f"status={status or 'expired'}"})
+            continue
+        if age_sec >= 600 and (o.get("paused") is True or o.get("online") is False or status == "paused"):
+            why = "paused/outbid" if (o.get("paused") or status == "paused") else "offline"
+            cancels.append({"id": oid, "server_id": sid, "reason": f"{why} age={int(age_sec)}s"})
             continue
 
         srv = server_by_id.get(int(sid)) if sid is not None else None
-        total_ths = server_total_ths(srv) if srv else None
+        total_ths = server_total_ths(srv) if srv else server_total_ths(o)
         if not total_ths or price_day <= 0:
             cancels.append({"id": oid, "server_id": sid, "reason": "unknown server/price"})
             continue
@@ -194,7 +201,7 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
             "id": oid,
             "server_id": int(sid),
             "type": otype,
-            "status": status or "active",
+            "status": "paused-init" if o.get("paused") else (status or "active"),
             "daily_usd": true_day,
             "roi_pct": roi_pct,
         })
@@ -330,12 +337,16 @@ def run_self_test():
     assert score_server(srv_low_rel, "spot", gross, {**cfg, "min_reliability": 0.0}) is not None, "low-reliability spot allowed when min_reliability=0.0"
     assert score_server(srv_low_rel, "on-demand", gross, {**cfg, "min_reliability": 0.0}) is None, "low-reliability on-demand still rejected (<0.80)"
 
+    now = 1_800_000_000.0
     orders = [
-        {"id": 1, "si": 999, "image": "ubuntu:22.04", "type": "spot", "price": 50.0, "status": "active"},
-        {"id": 2, "si": 121925, "image": "ghcr.io/nichesco/pearl:latest", "type": "spot", "price": 9.8, "status": "active"},
+        {"id": 1, "si": 999, "image": "ubuntu:22.04", "spot": True, "price": 50.0, "ct": now - 1000},
+        {"id": 2, "si": 121925, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 9.8, "ct": now - 1000},
+        {"id": 3, "si": 127593, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 1.74, "paused": True, "online": True, "ct": now - 60, "gpu_array": ["RTX 4070"]},
+        {"id": 4, "si": 127594, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 1.74, "paused": True, "online": True, "ct": now - 700, "gpu_array": ["RTX 4070"]},
     ]
-    cancels, keeps, rents, _ = plan_clore_actions(orders, [srv_good, srv_capped, srv_low_rel], gross, 10.0, cfg)
-    assert [c["id"] for c in cancels] == [2], f"expected low-ROI order 2 cancelled and order 1 untouched, got {cancels}"
+    cancels, keeps, rents, _ = plan_clore_actions(orders, [srv_good, srv_capped, srv_low_rel], gross, 10.0, cfg, now=now)
+    assert [c["id"] for c in cancels] == [2, 4], f"expected low-ROI 2 and old-paused 4 cancelled, got {cancels}"
+    assert [k["id"] for k in keeps] == [3], f"expected fresh paused-init order 3 kept via gpu_array fallback, got {keeps}"
     assert [r["server_id"] for r in rents] == [121925]
 
     payload = build_order_payload(rents[0], cfg)
