@@ -34,7 +34,7 @@ def load_config():
         "allow_spot": env_bool("CLORE_ALLOW_SPOT", "true"),
         "allow_on_demand": env_bool("CLORE_ALLOW_ON_DEMAND", "true"),
         "spot_buffer_usd": float(os.environ.get("CLORE_SPOT_BUFFER_USD", "0.05")),
-        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.95")),
+        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.0")),
         "min_cuda": float(os.environ.get("CLORE_MIN_CUDA", "12.8")),
         "currency": os.environ.get("CLORE_CURRENCY", "USD-Blockchain").strip(),
         "image": os.environ.get("CLORE_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
@@ -113,7 +113,8 @@ def score_server(server, mode, usd_per_100th_hr_gross, cfg):
     if currency not in (server.get("allowed_coins") or []):
         return None
     rel = float(server.get("reliability") or 0)
-    if rel < cfg["min_reliability"]:
+    req_rel = cfg["min_reliability"] if mode == "spot" else max(cfg["min_reliability"], 0.80)
+    if rel < req_rel:
         return None
     if parse_cuda_version(server.get("cuda_version")) < cfg["min_cuda"]:
         return None
@@ -325,7 +326,9 @@ def run_self_test():
     assert sc and abs(sc["bid_day"] - 7.05) < 1e-6 and sc["roi_pct"] > 35.0
     assert score_server(srv_good, "on-demand", gross, cfg)["roi_pct"] < 0
     assert score_server(srv_capped, "spot", gross, cfg) is None, "power-capped 4080 must be rejected"
-    assert score_server(srv_low_rel, "spot", gross, cfg) is None, "low-reliability server must be rejected"
+    assert score_server(srv_low_rel, "spot", gross, cfg) is None, "low-reliability server must be rejected when min_reliability=0.95"
+    assert score_server(srv_low_rel, "spot", gross, {**cfg, "min_reliability": 0.0}) is not None, "low-reliability spot allowed when min_reliability=0.0"
+    assert score_server(srv_low_rel, "on-demand", gross, {**cfg, "min_reliability": 0.0}) is None, "low-reliability on-demand still rejected (<0.80)"
 
     orders = [
         {"id": 1, "si": 999, "image": "ubuntu:22.04", "type": "spot", "price": 50.0, "status": "active"},
