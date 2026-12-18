@@ -34,7 +34,7 @@ def load_config():
         "allow_spot": env_bool("CLORE_ALLOW_SPOT", "true"),
         "allow_on_demand": env_bool("CLORE_ALLOW_ON_DEMAND", "true"),
         "spot_buffer_usd": float(os.environ.get("CLORE_SPOT_BUFFER_USD", "0.05")),
-        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.0")),
+        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.30")),
         "min_cuda": float(os.environ.get("CLORE_MIN_CUDA", "12.8")),
         "currency": os.environ.get("CLORE_CURRENCY", "USD-Blockchain").strip(),
         "image": os.environ.get("CLORE_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
