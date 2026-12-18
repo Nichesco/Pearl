@@ -426,7 +426,12 @@ def qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machi
         if c["machine_id"] in bl or c["machine_id"] in active_machines:
             continue
         scored.append(c)
-    scored.sort(key=lambda c: (c["roi_pct"], c["reliability2"]), reverse=True)
+    max_roi_by_mid = {}
+    for c in scored:
+        mid = c["machine_id"]
+        max_roi_by_mid[mid] = max(max_roi_by_mid.get(mid, c["roi_pct"]), c["roi_pct"])
+    # Rank machines by best ROI; within one machine prefer largest total profit/hr (e.g. 8x over 4x).
+    scored.sort(key=lambda c: (max_roi_by_mid[c["machine_id"]], c["rev_hr"] - c["true_hr"], c["roi_pct"], c["reliability2"]), reverse=True)
     return scored
 
 
@@ -705,7 +710,12 @@ def run_self_test():
     assert "-peryn-" in pp["label"] and pp["env"]["MINER"] == "peryn" and pp["env"]["PC_ADDRESS"] == "prl1peryn" and pp["env"]["PC_POOL_USDT"] == "0xUSDT" and pp["env"]["PC_RUNTIME"] == "process"
     assert pp["env"]["MIN_THS"] == "348.0" and pp["env"]["MIN_MARGIN"] == "1.08" and pp["env"]["WARMUP_SEC"] == "180" and float(pp["env"]["HOURLY_COST"]) > 0
 
-    # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id & ALL_TARGET_GPUS covers key models
+    # 8b. Same machine with multiple profitable slices prefers largest total profit/hr (e.g. 8x over 4x)
+    q_slices = qualifying_offers([
+        ({**offer_bid, "id": 401, "machine_id": "m_rig", "num_gpus": 4, "min_bid": 0.72}, "bid"),
+        ({**offer_bid, "id": 402, "machine_id": "m_rig", "num_gpus": 8, "min_bid": 1.48}, "bid"),
+    ], gross, {}, set(), cfg)
+    assert [q["offer_id"] for q in q_slices] == [402, 401], f"expected 8x before 4x on same host, got {q_slices}"
     q_all = qualifying_offers(offers, gross, bl_out2, set(), cfg)
     assert [q["offer_id"] for q in q_all] == [203, 204, 205]
     for model in ("RTX 5090", "RTX 4090", "RTX 3080 Ti", "RTX 3060 Ti"):
