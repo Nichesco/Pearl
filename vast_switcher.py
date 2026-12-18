@@ -56,7 +56,7 @@ MIN_GPU_DLPERF = {
     "RTX 2080 Ti": 6.0,
 }
 
-# All 27 benchmarked desktop RTX models scanned in <=2 queries (<=20 rows/run) to stay within Vast's 20k/day row quota.
+# All 27 benchmarked desktop RTX models scanned in 2 queries (<=21 rows/run) to stay within Vast's 20k/day row quota.
 ALL_TARGET_GPUS = [
     "RTX 5090", "RTX 4090",
     "RTX 5080", "RTX 4080", "RTX 4080S", "RTX 5070 Ti", "RTX 4070 Ti SUPER", "RTX 4070 Ti S", "RTX 4070 Ti", "RTX 3090 Ti", "RTX 3090",
@@ -79,7 +79,7 @@ def load_config():
         "stop_roi_pct": float(os.environ.get("VAST_STOP_ROI_PCT", "8.0")),
         "allow_bid": env_bool("VAST_ALLOW_BID", "true"),
         "allow_on_demand": env_bool("VAST_ALLOW_ON_DEMAND", "true"),
-        "bid_limit": int(os.environ.get("VAST_BID_LIMIT", "12")),
+        "bid_limit": int(os.environ.get("VAST_BID_LIMIT", "18")),
         "od_limit": int(os.environ.get("VAST_OD_LIMIT", "3")),
         "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.005")),
         "outbid_bid_buffer_usd": float(os.environ.get("VAST_OUTBID_BID_BUFFER_USD", "0.01")),
@@ -181,9 +181,10 @@ def search_offers(
     min_duration_sec,
     disk_gb=10.0,
     max_hr=None,
-    bid_limit=15,
-    od_limit=5,
+    bid_limit=18,
+    od_limit=3,
     api_key=None,
+    exclude_machines=None,
 ):
     base = {
         "external": {"eq": False},
@@ -196,6 +197,9 @@ def search_offers(
         "gpu_name": {"in": ALL_TARGET_GPUS},
         "order": [["dlperf_per_dphtotal", "desc"]],
     }
+    excl = sorted({int(m) for m in (exclude_machines or ()) if str(m).isdigit()})[:100]
+    if excl:
+        base["machine_id"] = {"notin": excl}
     if verified_only:
         base["verified"] = {"eq": True}
 
@@ -713,12 +717,12 @@ def run_self_test():
     )
     assert [d["id"] for d in wd_destroys] == [5] and wd_bl.get("m_good1", 0) >= now + 23 * 3600
 
-    # Verify defaults (verified_only=False, <=15 rows/run, direct Peryn) and benchmark lookup sanity
+    # Verify defaults (verified_only=False, <=21 rows/run, direct Peryn) and benchmark lookup sanity
     if "VAST_VERIFIED_ONLY" not in os.environ:
         assert load_config()["verified_only"] is False
     if not any(k in os.environ for k in ("VAST_BID_LIMIT", "VAST_OD_LIMIT", "VAST_MINER", "VAST_DISK_GB")):
         d_cfg = load_config()
-        assert d_cfg["bid_limit"] + d_cfg["od_limit"] <= 15
+        assert d_cfg["bid_limit"] + d_cfg["od_limit"] <= 21
         assert d_cfg["miner"] == "peryn" and d_cfg["disk_gb"] == 20.0
     assert match_gpu_ths("RTX 5090") == 435.0
     print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
@@ -793,6 +797,7 @@ def main():
                 bid_limit=cfg["bid_limit"],
                 od_limit=cfg["od_limit"],
                 api_key=cfg["api_key"] or None,
+                exclude_machines={k for k in new_bl if k.isdigit()} | {r["machine_id"] for r in keeps + destroys if r.get("machine_id")},
             )
         except RuntimeError as e:
             if "search_quota_exceeded" in str(e):
