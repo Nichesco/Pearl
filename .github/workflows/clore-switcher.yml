@@ -1,0 +1,51 @@
+name: Clore.ai Pearl Profit Switcher
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (true = log decisions without renting/cancelling)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clore-pearl-switcher
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Run Clore.ai ROI switcher
+        env:
+          CLORE_API_KEY: ${{ secrets.CLORE_API_KEY }}
+          CLORE_MAX_DAILY_USD: ${{ vars.CLORE_MAX_DAILY_USD || '200' }}
+          CLORE_MAX_ORDERS: ${{ vars.CLORE_MAX_ORDERS || '5' }}
+          CLORE_START_ROI_PCT: ${{ vars.CLORE_START_ROI_PCT || '15' }}
+          CLORE_STOP_ROI_PCT: ${{ vars.CLORE_STOP_ROI_PCT || '8' }}
+          CLORE_ALLOW_SPOT: ${{ vars.CLORE_ALLOW_SPOT || 'true' }}
+          CLORE_ALLOW_ON_DEMAND: ${{ vars.CLORE_ALLOW_ON_DEMAND || 'true' }}
+          CLORE_MINER: ${{ vars.CLORE_MINER || 'peryn' }}
+          CLORE_POOL: ${{ vars.CLORE_POOL || 'peryn.ai' }}
+          CLORE_WALLET: ${{ vars.CLORE_WALLET || 'prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7' }}
+          CLORE_PC_POOL_USDT: ${{ vars.CLORE_PC_POOL_USDT || '0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
+          CLORE_FEE_PCT: ${{ vars.CLORE_FEE_PCT || '3.0' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.CLORE_DRY_RUN || 'false' }}
+        run: |
+          if [ -z "${CLORE_API_KEY}" ] && [ "${DRY_RUN}" != "true" ]; then
+            echo "CLORE_API_KEY secret is not configured yet; skipping live run."
+            exit 0
+          fi
+          python3 clore_switcher.py
