@@ -47,6 +47,7 @@ jobs:
           VAST_VERIFIED_ONLY: ${{ vars.VAST_VERIFIED_ONLY || 'false' }}
           VAST_MIN_RELIABILITY: ${{ vars.VAST_MIN_RELIABILITY || '0.0' }}
           VAST_BID_BUFFER_USD: ${{ vars.VAST_BID_BUFFER_USD || '0.005' }}
+          VAST_OUTBID_BID_BUFFER_USD: ${{ vars.VAST_OUTBID_BID_BUFFER_USD || '0.01' }}
           VAST_BID_LIMIT: ${{ vars.VAST_BID_LIMIT || '12' }}
           VAST_OD_LIMIT: ${{ vars.VAST_OD_LIMIT || '3' }}
           VAST_DISK_GB: ${{ vars.VAST_DISK_GB || '20' }}

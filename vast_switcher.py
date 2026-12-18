@@ -82,6 +82,7 @@ def load_config():
         "bid_limit": int(os.environ.get("VAST_BID_LIMIT", "12")),
         "od_limit": int(os.environ.get("VAST_OD_LIMIT", "3")),
         "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.005")),
+        "outbid_bid_buffer_usd": float(os.environ.get("VAST_OUTBID_BID_BUFFER_USD", "0.01")),
         "verified_only": env_bool("VAST_VERIFIED_ONLY", "false"),
         "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.0")),
         "min_cuda": float(os.environ.get("VAST_MIN_CUDA", "12.8")),
@@ -353,7 +354,13 @@ def _driver_incompatible_for_miner(gpu_name, driver_version, miner):
     return False
 
 
-def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
+def _bid_buffer_for(machine_id, bl, cfg):
+    if machine_id and f"bid_bump:{machine_id}" in (bl or {}):
+        return max(cfg["bid_buffer_usd"], cfg.get("outbid_bid_buffer_usd", cfg["bid_buffer_usd"]))
+    return cfg["bid_buffer_usd"]
+
+
+def score_offer(offer, mode, usd_per_100th_hr_gross, cfg, bid_buffer_usd=None):
     gpu_name = offer.get("gpu_name") or ""
     num_gpus = int(offer.get("num_gpus") or 1)
     ths_per_gpu = match_gpu_ths(gpu_name)
@@ -371,7 +378,7 @@ def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
         base = float(offer.get("min_bid") or 0)
         if base <= 0:
             return None
-        gpu_hr = round(base + cfg["bid_buffer_usd"], 4)
+        gpu_hr = round(base + (cfg["bid_buffer_usd"] if bid_buffer_usd is None else bid_buffer_usd), 4)
     else:
         gpu_hr = float(offer.get("dph_base") or offer.get("dph_total") or 0)
         if gpu_hr <= 0:
@@ -408,7 +415,8 @@ def score_offer(offer, mode, usd_per_100th_hr_gross, cfg):
 def qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machines, cfg):
     scored = []
     for offer, mode in offers_with_mode:
-        c = score_offer(offer, mode, usd_per_100th_hr_gross, cfg)
+        mid = str(offer.get("machine_id") or "")
+        c = score_offer(offer, mode, usd_per_100th_hr_gross, cfg, bid_buffer_usd=_bid_buffer_for(mid, bl, cfg))
         if not c or c["roi_pct"] < cfg["start_roi_pct"]:
             continue
         if c["machine_id"] in bl or c["machine_id"] in active_machines:
@@ -426,6 +434,7 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
     active_machines = set()
     active_count = 0
     planned_daily_usd = 0.0
+    destroyed_machines = set()
 
     for inst in instances:
         label = inst.get("label") or ""
@@ -444,8 +453,17 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
             is_crash = actual in ("exited", "error") or is_stuck
             ttl_hrs = cfg["blacklist_ttl_hrs"] if is_crash else cfg["outbid_cooldown_hrs"]
             if mid:
-                bl[mid] = max(bl.get(mid, 0.0), now + ttl_hrs * 3600.0)
-            reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
+                destroyed_machines.add(mid)
+                bump_key = f"bid_bump:{mid}"
+                if not is_crash and bump_key not in bl:
+                    # First outbid: bump buffer (0.005 -> 0.01) for next run instead of cooling down.
+                    bl[bump_key] = now + cfg["blacklist_ttl_hrs"] * 3600.0
+                    reason = f"status={actual or cur_state} age={int(age_sec)}s (retry bumped bid)"
+                else:
+                    bl[mid] = max(bl.get(mid, 0.0), now + ttl_hrs * 3600.0)
+                    reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
+            else:
+                reason = f"status={actual or cur_state} age={int(age_sec)}s (cooldown {ttl_hrs:.0f}h)"
             destroys.append({"id": iid, "label": label, "machine_id": mid, "reason": reason})
             continue
 
@@ -497,7 +515,7 @@ def plan_vast_actions(instances, offers_with_mode, usd_per_100th_hr_gross, black
             destroys.append({"id": r["id"], "label": r["label"], "machine_id": r["machine_id"], "reason": "over daily budget"})
 
     # Phase 3: score and select new offers
-    scored = qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machines, cfg)
+    scored = qualifying_offers(offers_with_mode, usd_per_100th_hr_gross, bl, active_machines | destroyed_machines, cfg)
     rents = []
     rented_machines = set(active_machines)
     for c in scored:
@@ -642,12 +660,19 @@ def run_self_test():
     assert 1 not in d_ids, "non-managed instance must never be touched"
     assert {2, 3, 4, 6}.issubset(d_ids), f"expected crashed/outbid/low/over-budget destroyed, got {d_ids}"
     assert bl.get("m_crash", 0) >= now + 23 * 3600
-    assert now + 3500 <= bl.get("m_outbid", 0) <= now + 3700
+    assert f"bid_bump:m_outbid" in bl and "m_outbid" not in bl, "first outbid must arm bid_bump without 1h cooldown"
     assert spend <= 17.0 + 1e-6
+
+    # 5b. Outbid escalation: next run retries m_outbid at outbid_bid_buffer_usd (0.01), second outbid cools down 1h
+    cfg_bump = {**cfg, "bid_buffer_usd": 0.005, "outbid_bid_buffer_usd": 0.01, "max_daily_usd": 20.0, "max_instances": 4}
+    _, _, rents_bump, _, _ = plan_vast_actions([], [({**offer_bid, "id": 202, "machine_id": "m_outbid"}, "bid")], gross, bl, now, cfg_bump)
+    assert len(rents_bump) == 1 and abs(rents_bump[0]["gpu_hr"] - 0.190) < 1e-6, f"expected bumped bid $0.190, got {rents_bump}"
+    _, _, _, bl_out2, _ = plan_vast_actions([instances[2]], [], gross, bl, now, cfg_bump)
+    assert now + 3500 <= bl_out2.get("m_outbid", 0) <= now + 3700 and "bid_bump:m_outbid" in bl_out2
 
     # 6. Renting picks m_new at most once and formats bid vs on-demand payloads cleanly
     cfg_rent = {**cfg, "max_daily_usd": 20.0, "max_instances": 4}
-    _, _, rents2, _, _ = plan_vast_actions([], offers, gross, bl, now, cfg_rent)
+    _, _, rents2, _, _ = plan_vast_actions([], offers, gross, bl_out2, now, cfg_rent)
     assert [r["offer_id"] for r in rents2] == [203, 204], f"expected best offers on m_good1 and m_new, got {rents2}"
     p_bid = build_create_payload(rents2[0], cfg)
     assert p_bid["runtype"] == "args" and "price" in p_bid and p_bid["env"]["MIN_THS"] == "348.0"
@@ -677,7 +702,7 @@ def run_self_test():
     assert pp["env"]["MIN_THS"] == "348.0" and pp["env"]["MIN_MARGIN"] == "1.08" and pp["env"]["WARMUP_SEC"] == "180" and float(pp["env"]["HOURLY_COST"]) > 0
 
     # 8. qualifying_offers preserves sorted fallback candidates on the same machine_id & ALL_TARGET_GPUS covers key models
-    q_all = qualifying_offers(offers, gross, bl, set(), cfg)
+    q_all = qualifying_offers(offers, gross, bl_out2, set(), cfg)
     assert [q["offer_id"] for q in q_all] == [203, 204, 205]
     for model in ("RTX 5090", "RTX 4090", "RTX 3080 Ti", "RTX 3060 Ti"):
         assert model in ALL_TARGET_GPUS
@@ -782,7 +807,7 @@ def main():
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== Pearl Vast.ai Switcher ({mode_tag}) ===")
     print(f"Market : PEARL=${price_usd:.4f} ({price_src}) | Net={net_h/1e18:.2f} EH/s ({net_src}) | Gross=${usd_per_100th_hr:.4f}/hr per 100 TH/s")
-    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% VER={'only' if cfg['verified_only'] else 'all'} | BL={len(new_bl)}")
+    print(f"Rules  : MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_INST={cfg['max_instances']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% VER={'only' if cfg['verified_only'] else 'all'} | BL={sum(1 for k in new_bl if not k.startswith('bid_bump:'))}")
     if peryn_watch_line:
         print(peryn_watch_line)
 
@@ -797,7 +822,7 @@ def main():
     # Show top 12 scored offers overall for visibility, plus planned RENT actions
     all_scored = [
         s for o, m in offers
-        for s in [score_offer(o, m, usd_per_100th_hr, cfg)]
+        for s in [score_offer(o, m, usd_per_100th_hr, cfg, bid_buffer_usd=_bid_buffer_for(str(o.get("machine_id") or ""), new_bl, cfg))]
         if s and s["machine_id"] not in new_bl
     ]
     all_scored.sort(key=lambda s: s["roi_pct"], reverse=True)
@@ -822,7 +847,8 @@ def main():
     active_machines = {k["machine_id"] for k in keeps if k.get("machine_id")}
     active_count = len(keeps)
     live_daily_usd = sum(k["daily_usd"] for k in keeps)
-    candidates = qualifying_offers(offers, usd_per_100th_hr, new_bl, active_machines, cfg)
+    destroyed_machines = {d["machine_id"] for d in destroys if d.get("machine_id")}
+    candidates = qualifying_offers(offers, usd_per_100th_hr, new_bl, active_machines | destroyed_machines, cfg)
 
     for r in candidates:
         if active_count >= cfg["max_instances"]:
