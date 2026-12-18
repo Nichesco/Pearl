@@ -37,7 +37,7 @@ jobs:
           CLORE_STOP_ROI_PCT: ${{ vars.CLORE_STOP_ROI_PCT || '8' }}
           CLORE_ALLOW_SPOT: ${{ vars.CLORE_ALLOW_SPOT || 'true' }}
           CLORE_ALLOW_ON_DEMAND: ${{ vars.CLORE_ALLOW_ON_DEMAND || 'true' }}
-          CLORE_MIN_RELIABILITY: ${{ vars.CLORE_MIN_RELIABILITY || '0.30' }}
+          CLORE_MIN_RELIABILITY: ${{ vars.CLORE_MIN_RELIABILITY || '0.0' }}
           CLORE_MINER: ${{ vars.CLORE_MINER || 'peryn' }}
           CLORE_POOL: ${{ vars.CLORE_POOL || 'peryn.ai' }}
           CLORE_WALLET: ${{ vars.CLORE_WALLET || 'prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7' }}

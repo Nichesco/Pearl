@@ -83,7 +83,7 @@ def load_config():
         "od_limit": int(os.environ.get("VAST_OD_LIMIT", "3")),
         "bid_buffer_usd": float(os.environ.get("VAST_BID_BUFFER_USD", "0.015")),
         "verified_only": env_bool("VAST_VERIFIED_ONLY", "false"),
-        "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.30")),
+        "min_reliability": float(os.environ.get("VAST_MIN_RELIABILITY", "0.0")),
         "min_cuda": float(os.environ.get("VAST_MIN_CUDA", "12.8")),
         "min_duration_sec": float(os.environ.get("VAST_MIN_DURATION_SEC", "3600")),
         "disk_gb": float(os.environ.get("VAST_DISK_GB", "20.0")),
