@@ -239,6 +239,16 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
     return cancels, keeps, rents, planned_daily
 
 
+def can_retry_min_price(rev_day, min_price, start_roi_pct, max_daily_usd, spent_daily_usd):
+    mp = round(float(min_price or 0), 2)
+    if mp <= 0:
+        return False, 0.0, 0.0, -100.0
+    true_day = mp * SPOT_FEE_MULT + SPOT_CREATION_USD
+    roi_pct = (rev_day / true_day - 1.0) * 100.0
+    ok = roi_pct >= start_roi_pct and (spent_daily_usd + true_day <= max_daily_usd)
+    return ok, mp, true_day, roi_pct
+
+
 def build_order_payload(cand, cfg):
     gpu_slug = re.sub(r"[^A-Za-z0-9]+", "", cand["gpu_str"]).upper()[:20]
     worker = f"CLORE-{cand['server_id']}-{gpu_slug}"[:32]
@@ -333,6 +343,14 @@ def run_self_test():
     # Low balance blocks new rents
     _, _, rents_empty, _ = plan_clore_actions([], [srv_good], gross, 0.10, cfg)
     assert rents_empty == []
+
+    # min_price auto-retry: accepts profitable raise, rejects unprofitable or over-budget
+    ok1, mp1, _, roi1 = can_retry_min_price(9.97, 7.58, 15.0, 20.0, 0.0)
+    assert ok1 and mp1 == 7.58 and roi1 > 25.0
+    ok2, _, _, _ = can_retry_min_price(9.97, 10.53, 15.0, 20.0, 0.0)
+    assert not ok2
+    ok3, _, _, _ = can_retry_min_price(9.97, 7.58, 15.0, 5.0, 0.0)
+    assert not ok3
     print(f"SELF-TEST PASSED | Sample 11x 3060 Ti spot ROI={sc['roi_pct']:+.1f}% (bid=${sc['bid_day']:.2f}/d)")
 
 
@@ -406,18 +424,28 @@ def main():
         except Exception as e:
             print(f"[err] CANCEL order={c['id']}: {e}", file=sys.stderr)
 
+    live_daily = sum(k["daily_usd"] for k in keeps)
     for r in rents:
+        if live_daily + r["true_day"] > cfg["max_daily_usd"]:
+            continue
         payload = build_order_payload(r, cfg)
         try:
             resp = clore_request("POST", "create_order", api_key=cfg["api_key"], payload=payload)
-            if (resp or {}).get("code") != 0:
-                if (resp or {}).get("error") == "below_min_raise_step":
-                    mp_req = float((resp or {}).get("min_price") or 0)
-                    mp_roi = (r["rev_day"] / (mp_req * SPOT_FEE_MULT + SPOT_CREATION_USD) - 1.0) * 100.0 if mp_req > 0 else -100.0
-                    print(f"[skip] RENT srv={r['server_id']} requires min_price=${mp_req:.2f}/d (ROI={mp_roi:+.1f}%)")
+            if (resp or {}).get("code") != 0 and (resp or {}).get("error") == "below_min_raise_step":
+                ok, mp, mp_true, mp_roi = can_retry_min_price(
+                    r["rev_day"], (resp or {}).get("min_price"), cfg["start_roi_pct"], cfg["max_daily_usd"], live_daily
+                )
+                if ok:
+                    retry_cand = {**r, "bid_day": mp, "true_day": mp_true, "roi_pct": mp_roi}
+                    resp = clore_request("POST", "create_order", api_key=cfg["api_key"], payload=build_order_payload(retry_cand, cfg))
+                    r = retry_cand
                 else:
-                    print(f"[err] RENT srv={r['server_id']} -> {resp}", file=sys.stderr)
+                    print(f"[skip] RENT srv={r['server_id']} requires min_price=${mp:.2f}/d (ROI={mp_roi:+.1f}%)")
+                    continue
+            if (resp or {}).get("code") != 0:
+                print(f"[err] RENT srv={r['server_id']} -> {resp}", file=sys.stderr)
                 continue
+            live_daily += r["true_day"]
             print(f"[ok] RENT srv={r['server_id']} [{r['mode']}] {r['gpu_str']} @ ${r['bid_day']:.2f}/d (ROI={r['roi_pct']:+.1f}%) -> {resp}")
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")[:200]
