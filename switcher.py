@@ -43,7 +43,7 @@ GPU_BENCHMARKS_THS = [
     ("RTX 5060", 74.0),
     ("RTX 4060 Laptop", None),
     ("RTX 4060", 65.2),
-    ("RTX 3060 Ti", 59.6),
+    ("RTX 3060 Ti", 50.0),
     ("RTX 3060 Laptop", None),
     ("RTX 3060", 49.0),
     ("RTX 2080 Ti", 92.3),

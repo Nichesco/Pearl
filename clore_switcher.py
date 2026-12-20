@@ -358,7 +358,7 @@ def run_self_test():
     srv_low_rel = {**srv_good, "id": 100724, "reliability": 0.57}
 
     sc = score_server(srv_good, "spot", gross, cfg)
-    assert sc and abs(sc["bid_day"] - 7.05) < 1e-6 and sc["roi_pct"] > 35.0
+    assert sc and abs(sc["bid_day"] - 7.05) < 1e-6 and sc["roi_pct"] > 15.0
     assert score_server(srv_good, "on-demand", gross, cfg)["roi_pct"] < 0
     assert score_server(srv_capped, "spot", gross, cfg) is None, "power-capped 4080 must be rejected"
     assert score_server(srv_low_rel, "spot", gross, cfg) is None, "low-reliability server must be rejected when min_reliability=0.95"
@@ -384,7 +384,7 @@ def run_self_test():
 
     payload = build_order_payload(rents[0], cfg)
     assert payload["renting_server"] == 121925 and payload["type"] == "spot" and payload["spotprice"] == 7.05
-    assert payload["env"]["MINER"] == "peryn" and payload["env"]["MIN_THS"] == "524.5" and payload["env"]["WARMUP_SEC"] == "240"
+    assert payload["env"]["MINER"] == "peryn" and payload["env"]["MIN_THS"] == "440.0" and payload["env"]["WARMUP_SEC"] == "240"
     assert len(json.dumps(payload["env"])) <= 300, "Clore env must stay compact to avoid HTTP 500 code:1"
 
     # Low balance blocks new rents
