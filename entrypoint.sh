@@ -10,6 +10,7 @@ fi
 
 POOL="${POOL:-stratum+ssl://fr.pearl.gfwroute.com:1200}"
 MINER=$(echo "${MINER:-onezerominer}" | tr '[:upper:]' '[:lower:]')
+WORKER_ORIG="${WORKER:-}"
 if [ -n "${WORKER_PREFIX:-}" ]; then
   WORKER="${WORKER_PREFIX}"
 else
@@ -121,8 +122,17 @@ refresh_dynamic_min_ths() {
 if command -v nvidia-smi >/dev/null 2>&1; then
   GPU_INFO=$(nvidia-smi --query-gpu=name,driver_version,power.limit --format=csv,noheader | head -n1 || true)
   GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 || true)
+  GPU_COUNT=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -c . || echo "1")
   DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | tr -d '[:space:]' || true)
-  echo "[boot] Host GPU: ${GPU_INFO}"
+  echo "[boot] Host GPU: ${GPU_COUNT}x ${GPU_INFO}"
+
+  if [ -z "${WORKER_PREFIX:-}" ] && [ -z "${WORKER_ORIG:-}" ] && [ -n "$GPU_NAME" ]; then
+    GPU_SLUG=$(echo "$GPU_NAME" | sed -E 's/NVIDIA|GeForce|Laptop GPU//Ig; s/[^A-Za-z0-9]+//g' | cut -c1-12)
+    if [ -n "$GPU_SLUG" ]; then
+      HOST_SLUG=$(echo "${HOSTNAME:-rig}" | tr -cd 'A-Za-z0-9_-' | cut -c1-16)
+      WORKER=$(echo "${GPU_COUNT}x${GPU_SLUG}-${HOST_SLUG}" | cut -c1-32)
+    fi
+  fi
 
   if [ "$REJECT_5090D" = "1" ] && echo "$GPU_NAME" | grep -qi "5090 D"; then
     reallocate "RTX 5090 D detected"
