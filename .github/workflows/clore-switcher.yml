@@ -38,11 +38,11 @@ jobs:
           CLORE_ALLOW_SPOT: ${{ vars.CLORE_ALLOW_SPOT || 'true' }}
           CLORE_ALLOW_ON_DEMAND: ${{ vars.CLORE_ALLOW_ON_DEMAND || 'true' }}
           CLORE_MIN_RELIABILITY: ${{ vars.CLORE_MIN_RELIABILITY || '0.0' }}
-          CLORE_MINER: ${{ vars.CLORE_MINER || 'peryn' }}
-          CLORE_POOL: ${{ vars.CLORE_POOL || 'peryn.ai' }}
+          CLORE_MINER: ${{ vars.CLORE_MINER || 'wildrig-ng' }}
+          CLORE_POOL: ${{ vars.CLORE_POOL || 'stratum+tcp://pearl-eu-1.pearlhash.io:9000' }}
           CLORE_WALLET: ${{ vars.CLORE_WALLET || 'prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7' }}
           CLORE_PC_POOL_USDT: ${{ vars.CLORE_PC_POOL_USDT || '0xd26917B05bc4c1eF781dF136ad4B1E6483e90706' }}
-          CLORE_FEE_PCT: ${{ vars.CLORE_FEE_PCT || '3.0' }}
+          CLORE_FEE_PCT: ${{ vars.CLORE_FEE_PCT || '1.0' }}
           CLORE_BLOCKED_COUNTRIES: ${{ vars.CLORE_BLOCKED_COUNTRIES || 'CN' }}
           CLORE_ZERO_SHARE_KILL_SEC: ${{ vars.CLORE_ZERO_SHARE_KILL_SEC || '1200' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || vars.CLORE_DRY_RUN || 'false' }}

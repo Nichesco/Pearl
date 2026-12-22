@@ -29,6 +29,16 @@ RUN curl -fsSL "$WILDRIG_URL" -o /tmp/wildrig.tar.gz \
     && chmod +x /miner/wildrig-multi \
     && test -x /miner/wildrig-multi
 
+ARG WILDRIG_NG_URL="https://github.com/andru-kun/wildrig-ng/releases/download/1.0.15/wildrig-ng-linux-1.0.15.tar.gz"
+ARG WILDRIG_NG_SHA256="faea341891d05d55bc6595a68df97a3963da3b048f2278d98c5d13a41b09bc0a"
+
+RUN curl -fsSL "$WILDRIG_NG_URL" -o /tmp/wildrig-ng.tar.gz \
+    && echo "${WILDRIG_NG_SHA256}  /tmp/wildrig-ng.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/wildrig-ng.tar.gz --strip-components=1 -C /miner wildrig-ng/wildrig-ng \
+    && rm -f /tmp/wildrig-ng.tar.gz \
+    && chmod +x /miner/wildrig-ng \
+    && test -x /miner/wildrig-ng
+
 ARG SRB_URL="https://github.com/doktor83/SRBMiner-Multi/releases/download/3.9.2/SRBMiner-Multi-3-9-2-Linux.tar.gz"
 ARG SRB_SHA256="c358fea20d6ae4d48445d8ad25d8b7bd5aaf6f30270bd3f13b2b8ac3ef701a55"
 

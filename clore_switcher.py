@@ -38,11 +38,11 @@ def load_config():
         "min_cuda": float(os.environ.get("CLORE_MIN_CUDA", "12.8")),
         "currency": os.environ.get("CLORE_CURRENCY", "USD-Blockchain").strip(),
         "image": os.environ.get("CLORE_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
-        "miner": os.environ.get("CLORE_MINER", "peryn").strip().lower(),
-        "pool": os.environ.get("CLORE_POOL", "peryn.ai").strip(),
+        "miner": os.environ.get("CLORE_MINER", "wildrig-ng").strip().lower(),
+        "pool": os.environ.get("CLORE_POOL", "stratum+tcp://pearl-eu-1.pearlhash.io:9000").strip(),
         "wallet": os.environ.get("CLORE_WALLET", "prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7").strip(),
         "pc_pool_usdt": os.environ.get("CLORE_PC_POOL_USDT", "0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
-        "fee_pct": float(os.environ.get("CLORE_FEE_PCT", "3.0")),
+        "fee_pct": float(os.environ.get("CLORE_FEE_PCT", "1.0")),
         "managed_image_prefix": os.environ.get("CLORE_MANAGED_IMAGE_PREFIX", "ghcr.io/nichesco/pearl").strip(),
         "blocked_countries": {c.strip().upper() for c in os.environ.get("CLORE_BLOCKED_COUNTRIES", "CN").split(",") if c.strip()},
         "zero_share_kill_sec": int(os.environ.get("CLORE_ZERO_SHARE_KILL_SEC", "1200")),
@@ -296,14 +296,15 @@ def build_order_payload(cand, cfg):
     # entrypoint.sh already defaults PC_RUNTIME=process, FEE_PCT=3.0 (peryn), REJECT_5090D=1.
     env = {
         "MINER": cfg["miner"],
-        "PC_ADDRESS": cfg["wallet"],
-        "PC_POOL_USDT": cfg["pc_pool_usdt"],
         "MIN_THS": f"{min_ths}",
         "HOURLY_COST": f"{hourly_cost:.4f}",
         "MIN_MARGIN": f"{min_margin:.2f}",
         "WARMUP_SEC": "240",
     }
-    if cfg["miner"] != "peryn":
+    if cfg["miner"] == "peryn":
+        env["PC_ADDRESS"] = cfg["wallet"]
+        env["PC_POOL_USDT"] = cfg["pc_pool_usdt"]
+    else:
         env["POOL"] = cfg["pool"]
         env["WALLET"] = cfg["wallet"]
         env["FEE_PCT"] = f"{cfg['fee_pct']:.2f}"

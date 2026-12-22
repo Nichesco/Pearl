@@ -26,7 +26,7 @@ if [ "$MINER" = "srbminer" ] && [ -n "$NEB_POOL" ] && [ -n "$NEB_WALLET" ]; then
   DUAL_NEB=1
 fi
 if [ -z "${FEE_PCT:-}" ]; then
-  if [ "$MINER" = "wildrig" ]; then
+  if [ "$MINER" = "wildrig" ] || [ "$MINER" = "wildrig-ng" ]; then
     FEE_PCT="1.0"
   elif [ "$MINER" = "srbminer" ]; then
     FEE_PCT="1.85"
@@ -185,6 +185,21 @@ if [ "$MINER" = "wildrig" ]; then
     --api-port 3001 \
     --print-time 30 &
   MINER_PID=$!
+elif [ "$MINER" = "wildrig-ng" ]; then
+  WNG_ARGS=(
+    --algo pearlhash
+    --url "$POOL"
+    --user "$WALLET"
+    --pass "$PASS"
+    --api-port 3001
+    --ui-print-time 30
+  )
+  case "$WALLET" in
+    *.*) ;;
+    *) WNG_ARGS+=(--worker "$WORKER") ;;
+  esac
+  /miner/wildrig-ng "${WNG_ARGS[@]}" &
+  MINER_PID=$!
 elif [ "$MINER" = "onezerominer" ]; then
   /miner/onezerominer \
     --disable-amd \
@@ -249,7 +264,7 @@ elif [ "$MINER" = "peryn" ]; then
   /miner/pc-agent launch -- supervise &
   MINER_PID=$!
 else
-  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer', 'wildrig', 'srbminer', or 'peryn'."
+  echo "[error] Unsupported MINER='${MINER}'. Use 'onezerominer', 'wildrig', 'wildrig-ng', 'srbminer', or 'peryn'."
   sleep 30
   exit 1
 fi

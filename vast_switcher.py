@@ -91,12 +91,12 @@ def load_config():
         "est_image_gb": float(os.environ.get("VAST_EST_IMAGE_GB", "1.2")),
         "amortize_hrs": float(os.environ.get("VAST_AMORTIZE_HRS", "6.0")),
         "image": os.environ.get("VAST_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
-        "miner": os.environ.get("VAST_MINER", "peryn").strip().lower(),
-        "pool": os.environ.get("VAST_POOL", "peryn.ai").strip(),
+        "miner": os.environ.get("VAST_MINER", "wildrig-ng").strip().lower(),
+        "pool": os.environ.get("VAST_POOL", "stratum+tcp://pearl-eu-1.pearlhash.io:9000").strip(),
         "wallet": os.environ.get("VAST_WALLET", "prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7").strip(),
-        "fee_pct": float(os.environ.get("VAST_FEE_PCT", "3.0")),
+        "fee_pct": float(os.environ.get("VAST_FEE_PCT", "1.0")),
         "pc_pool_usdt": os.environ.get("VAST_PC_POOL_USDT", "0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
-        "auto_peryn_at_prl": float(os.environ.get("VAST_AUTO_PERYN_AT_PRL", "5.05")),
+        "auto_peryn_at_prl": float(os.environ.get("VAST_AUTO_PERYN_AT_PRL", "0")),
         "peryn_address": os.environ.get("VAST_PERYN_ADDRESS", "prl1pmgajpa6rm6xc0zks4pa47upquqdeyemvux8r5z9z852c828pz7zqver0q7").strip(),
         "peryn_usdt": os.environ.get("VAST_PERYN_USDT", "0xd26917B05bc4c1eF781dF136ad4B1E6483e90706").strip(),
         "peryn_fee_pct": float(os.environ.get("VAST_PERYN_FEE_PCT", "3.0")),
@@ -727,13 +727,13 @@ def run_self_test():
     )
     assert [d["id"] for d in wd_destroys] == [5] and wd_bl.get("m_good1", 0) >= now + 23 * 3600
 
-    # Verify defaults (verified_only=False, <=21 rows/run, direct Peryn) and benchmark lookup sanity
+    # Verify defaults (verified_only=False, <=21 rows/run, wildrig-ng) and benchmark lookup sanity
     if "VAST_VERIFIED_ONLY" not in os.environ:
         assert load_config()["verified_only"] is False
     if not any(k in os.environ for k in ("VAST_BID_LIMIT", "VAST_OD_LIMIT", "VAST_MINER", "VAST_DISK_GB")):
         d_cfg = load_config()
         assert d_cfg["bid_limit"] + d_cfg["od_limit"] <= 21
-        assert d_cfg["miner"] == "peryn" and d_cfg["disk_gb"] == 20.0
+        assert d_cfg["miner"] == "wildrig-ng" and d_cfg["disk_gb"] == 20.0
     assert match_gpu_ths("RTX 5090") == 435.0
     print(f"SELF-TEST PASSED | Live check: 5090 offer ROI={sb['roi_pct']:+.1f}% (bid=${sb['gpu_hr']:.3f}/hr)")
 
