@@ -49,16 +49,6 @@ RUN curl -fsSL "$SRB_URL" -o /tmp/srb.tar.gz \
     && chmod +x /miner/SRBMiner-MULTI \
     && test -x /miner/SRBMiner-MULTI
 
-ARG NODARA_URL="https://downloads.nodara.network/miner/0.1.4/nodara-miner-0.1.4-lean-linux-x86_64.tar.gz"
-ARG NODARA_SHA256="fe2ded698910f9afdc44c562230c925ebf4cd14b5007a1b1664f75b8f98f32e4"
-
-RUN mkdir -p /miner/nodara /miner/models \
-    && curl -fsSL "$NODARA_URL" -o /tmp/nodara.tar.gz \
-    && echo "${NODARA_SHA256}  /tmp/nodara.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/nodara.tar.gz --strip-components=1 -C /miner/nodara \
-    && rm -f /tmp/nodara.tar.gz \
-    && test -x /miner/nodara/bin/nodara-miner
-
 ARG PERYN_URL="https://node.peryn.ai/agent/v1/releases/0.5.30/pc-agent-linux-amd64"
 ARG PERYN_SHA256="b5f6fc0deb84d7625ef754ff5a946dc0fbe6f5a204a02c0c2aa93af25a310113"
 
