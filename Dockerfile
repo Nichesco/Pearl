@@ -29,8 +29,8 @@ RUN curl -fsSL "$WILDRIG_URL" -o /tmp/wildrig.tar.gz \
     && chmod +x /miner/wildrig-multi \
     && test -x /miner/wildrig-multi
 
-ARG WILDRIG_NG_URL="https://github.com/andru-kun/wildrig-ng/releases/download/1.0.15/wildrig-ng-linux-1.0.15.tar.gz"
-ARG WILDRIG_NG_SHA256="faea341891d05d55bc6595a68df97a3963da3b048f2278d98c5d13a41b09bc0a"
+ARG WILDRIG_NG_URL="https://github.com/andru-kun/wildrig-ng/releases/download/1.0.16/wildrig-ng-linux-1.0.16.tar.gz"
+ARG WILDRIG_NG_SHA256="4afbf32ac83bbb30686f64b9a6ae90bc88ecf70c1641180b671d570d27a3d701"
 
 RUN curl -fsSL "$WILDRIG_NG_URL" -o /tmp/wildrig-ng.tar.gz \
     && echo "${WILDRIG_NG_SHA256}  /tmp/wildrig-ng.tar.gz" | sha256sum -c - \
