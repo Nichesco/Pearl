@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 from switcher import fetch_pearl_price_usd, match_gpu_ths
-from vast_switcher import env_bool, fetch_conservative_pearl_network, is_power_capped
+from vast_switcher import env_bool, fetch_conservative_pearl_network, is_power_capped, load_blacklist, save_blacklist
 
 CLORE_API = "https://api.clore.ai/v1"
 SPOT_FEE_MULT = 1.0125      # 1.25% Clore spot renter fee
@@ -34,7 +34,7 @@ def load_config():
         "allow_spot": env_bool("CLORE_ALLOW_SPOT", "true"),
         "allow_on_demand": env_bool("CLORE_ALLOW_ON_DEMAND", "true"),
         "spot_buffer_usd": float(os.environ.get("CLORE_SPOT_BUFFER_USD", "0.05")),
-        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.0")),
+        "min_reliability": float(os.environ.get("CLORE_MIN_RELIABILITY", "0.85")),
         "min_cuda": float(os.environ.get("CLORE_MIN_CUDA", "12.8")),
         "currency": os.environ.get("CLORE_CURRENCY", "USD-Blockchain").strip(),
         "image": os.environ.get("CLORE_IMAGE", "ghcr.io/nichesco/pearl:latest").strip(),
@@ -45,7 +45,11 @@ def load_config():
         "fee_pct": float(os.environ.get("CLORE_FEE_PCT", "1.0")),
         "managed_image_prefix": os.environ.get("CLORE_MANAGED_IMAGE_PREFIX", "ghcr.io/nichesco/pearl").strip(),
         "blocked_countries": {c.strip().upper() for c in os.environ.get("CLORE_BLOCKED_COUNTRIES", "CN").split(",") if c.strip()},
-        "zero_share_kill_sec": int(os.environ.get("CLORE_ZERO_SHARE_KILL_SEC", "1200")),
+        "blocked_servers": {int(s.strip()) for s in os.environ.get("CLORE_BLOCKED_SERVERS", "128298").split(",") if s.strip().isdigit()},
+        "zero_share_kill_sec": int(os.environ.get("CLORE_ZERO_SHARE_KILL_SEC", "600")),
+        "blacklist_file": os.environ.get("CLORE_BLACKLIST_FILE", "clore_blacklist.json").strip(),
+        "blacklist_ttl_hrs": float(os.environ.get("CLORE_BLACKLIST_TTL_HRS", "24.0")),
+        "paused_cooldown_hrs": float(os.environ.get("CLORE_PAUSED_COOLDOWN_HRS", "2.0")),
     }
 
 
@@ -105,6 +109,55 @@ def fetch_peryn_accepted_1h(address, timeout=10):
         return None
 
 
+def fetch_pearlhash_workers(address, timeout=10):
+    if not address:
+        return None
+    url = f"https://pearlhash.io/api/v1/pearl/miner/{address}/workers"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        workers = data.get("workers")
+        return workers if isinstance(workers, list) else []
+    except Exception:
+        return None
+
+
+def pearlhash_order_dead_reason(oid, order_ct, workers, now, zero_share_kill_sec):
+    """Return a kill reason string if order `oid` has no live shares on pearlhash.io, else None.
+    Fails open (returns None) when `workers is None` (API unreachable)."""
+    if workers is None or oid is None:
+        return None
+    age_sec = max(0.0, now - float(order_ct or now))
+    if age_sec < zero_share_kill_sec:
+        return None
+    tag = f"o-{oid}".lower()
+    suffix = f"-{tag}"
+    matches = [
+        w for w in workers
+        if isinstance(w, dict) and (
+            (w.get("name") or "").strip().lower() == tag
+            or (w.get("name") or "").strip().lower().endswith(suffix)
+        )
+    ]
+    if not matches:
+        return f"pearlhash.io 0 shares/no worker age={int(age_sec)}s"
+    stale_limit = max(zero_share_kill_sec, 900)
+    newest_share = 0.0
+    for w in matches:
+        avg_5m = float((w.get("hashrate") or {}).get("avg_5m") or 0)
+        if w.get("online") or avg_5m > 0:
+            return None
+        ls = float(w.get("last_share_at") or 0)
+        if ls > newest_share:
+            newest_share = ls
+    if newest_share >= float(order_ct or 0) - 60 and (now - newest_share) < stale_limit:
+        return None
+    if newest_share <= 0:
+        return f"pearlhash.io 0 shares age={int(age_sec)}s"
+    return f"pearlhash.io offline/stalled {int(now - newest_share)}s"
+
+
 def server_total_ths(server, require_pl=False):
     gpus = server.get("gpu_array") or []
     if not gpus:
@@ -124,9 +177,16 @@ def server_total_ths(server, require_pl=False):
     return total
 
 
-def score_server(server, mode, usd_per_100th_hr_gross, cfg):
+def score_server(server, mode, usd_per_100th_hr_gross, cfg, blacklist=None, now=None):
     if server.get("rented"):
         return None
+    sid = int(server["id"])
+    if sid in cfg.get("blocked_servers", ()):
+        return None
+    if blacklist:
+        check_now = time.time() if now is None else float(now)
+        if float(blacklist.get(str(sid), 0)) > check_now:
+            return None
     cc = (((server.get("specs") or {}).get("net") or {}).get("cc") or "").upper()
     if cc and cc in cfg.get("blocked_countries", ()):
         return None
@@ -162,7 +222,7 @@ def score_server(server, mode, usd_per_100th_hr_gross, cfg):
     roi_pct = (rev_day / true_day - 1.0) * 100.0
     gpus = server.get("gpu_array") or []
     return {
-        "server_id": int(server["id"]),
+        "server_id": sid,
         "mode": mode,
         "gpu_str": (server.get("specs") or {}).get("gpu") or f"{len(gpus)}x {gpus[0]}",
         "num_gpus": len(gpus),
@@ -176,14 +236,28 @@ def score_server(server, mode, usd_per_100th_hr_gross, cfg):
     }
 
 
-def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg, now=None, peryn_accepted_1h=None):
+def plan_clore_actions(
+    orders, servers, usd_per_100th_hr_gross, usd_balance, cfg,
+    now=None, peryn_accepted_1h=None, pearlhash_workers=None, blacklist=None,
+):
     now = time.time() if now is None else float(now)
     server_by_id = {int(s["id"]): s for s in (servers or []) if s.get("id") is not None}
     cancels = []
     keeps = []
     healthy = []
     active_server_ids = set()
-    zero_share_kill_sec = int(cfg.get("zero_share_kill_sec", 1200))
+    new_bl = {str(k): float(v) for k, v in (blacklist or {}).items() if float(v) > now}
+    zero_share_kill_sec = int(cfg.get("zero_share_kill_sec", 600))
+    dead_ttl_sec = float(cfg.get("blacklist_ttl_hrs", 24.0)) * 3600.0
+    paused_ttl_sec = float(cfg.get("paused_cooldown_hrs", 2.0)) * 3600.0
+
+    def ban_server(sid_val, ttl_sec):
+        if sid_val is None:
+            return
+        sid_int = int(sid_val)
+        active_server_ids.add(sid_int)
+        key = str(sid_int)
+        new_bl[key] = max(new_bl.get(key, 0.0), now + ttl_sec)
 
     for o in (orders or []):
         img = (o.get("image") or "").strip()
@@ -195,21 +269,28 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
         otype = "spot" if is_spot else "on-demand"
         status = (o.get("status") or "").lower()
         price_day = float(o.get("price") or 0)
-        age_sec = max(0.0, now - float(o.get("ct") or now))
+        order_ct = float(o.get("ct") or now)
+        age_sec = max(0.0, now - order_ct)
 
         if o.get("expired") or status in ("cancelled", "expired", "failed"):
+            ban_server(sid, paused_ttl_sec)
             cancels.append({"id": oid, "server_id": sid, "reason": f"status={status or 'expired'}"})
             continue
         if age_sec >= 600 and (o.get("paused") is True or o.get("online") is False or status == "paused"):
             why = "paused/outbid" if (o.get("paused") or status == "paused") else "offline"
+            ban_server(sid, paused_ttl_sec)
             cancels.append({"id": oid, "server_id": sid, "reason": f"{why} age={int(age_sec)}s"})
             continue
         if cfg.get("miner") == "peryn" and peryn_accepted_1h == 0 and age_sec >= zero_share_kill_sec and not o.get("paused"):
-            # shortcut: stateless per run (no 24h cache); add actions/cache blacklist if a non-CN host keeps re-renting dead.
-            if sid is not None:
-                active_server_ids.add(int(sid))
+            ban_server(sid, dead_ttl_sec)
             cancels.append({"id": oid, "server_id": sid, "reason": f"peryn 0 shares/1h age={int(age_sec)}s"})
             continue
+        if "pearlhash.io" in (cfg.get("pool") or "").lower() and not o.get("paused"):
+            ph_reason = pearlhash_order_dead_reason(oid, order_ct, pearlhash_workers, now, zero_share_kill_sec)
+            if ph_reason:
+                ban_server(sid, dead_ttl_sec)
+                cancels.append({"id": oid, "server_id": sid, "reason": ph_reason})
+                continue
 
         srv = server_by_id.get(int(sid)) if sid is not None else None
         total_ths = server_total_ths(srv) if srv else server_total_ths(o)
@@ -253,7 +334,7 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
     scored = []
     for s in (servers or []):
         for mode in modes:
-            c = score_server(s, mode, usd_per_100th_hr_gross, cfg)
+            c = score_server(s, mode, usd_per_100th_hr_gross, cfg, blacklist=new_bl, now=now)
             if c and c["roi_pct"] >= cfg["start_roi_pct"] and c["server_id"] not in active_server_ids:
                 scored.append(c)
     scored.sort(key=lambda c: (c["roi_pct"], c["reliability"]), reverse=True)
@@ -272,7 +353,7 @@ def plan_clore_actions(orders, servers, usd_per_100th_hr_gross, usd_balance, cfg
             picked_servers.add(c["server_id"])
             planned_daily += c["true_day"]
 
-    return cancels, keeps, rents, planned_daily
+    return cancels, keeps, rents, planned_daily, new_bl
 
 
 def can_retry_min_price(rev_day, min_price, start_roi_pct, max_daily_usd, spent_daily_usd):
@@ -372,16 +453,19 @@ def run_self_test():
     assert score_server(srv_cn, "spot", gross, {**cfg, "blocked_countries": {"CN"}}) is None, "blocked country must be rejected"
 
     now = 1_800_000_000.0
+    assert score_server(srv_good, "spot", gross, {**cfg, "blocked_servers": {121925}}) is None, "blocked server must be rejected"
+    assert score_server(srv_good, "spot", gross, cfg, blacklist={"121925": now + 3600}, now=now) is None, "blacklisted server must be rejected"
     orders = [
         {"id": 1, "si": 999, "image": "ubuntu:22.04", "spot": True, "price": 50.0, "ct": now - 1000},
         {"id": 2, "si": 121925, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 9.8, "ct": now - 1000},
         {"id": 3, "si": 127593, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 1.74, "paused": True, "online": True, "ct": now - 60, "gpu_array": ["RTX 4070"]},
         {"id": 4, "si": 127594, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 1.74, "paused": True, "online": True, "ct": now - 700, "gpu_array": ["RTX 4070"]},
     ]
-    cancels, keeps, rents, _ = plan_clore_actions(orders, [srv_good, srv_capped, srv_low_rel], gross, 10.0, cfg, now=now)
+    cancels, keeps, rents, _, bl_out = plan_clore_actions(orders, [srv_good, srv_capped, srv_low_rel], gross, 10.0, cfg, now=now)
     assert [c["id"] for c in cancels] == [2, 4], f"expected low-ROI 2 and old-paused 4 cancelled, got {cancels}"
     assert [k["id"] for k in keeps] == [3], f"expected fresh paused-init order 3 kept via gpu_array fallback, got {keeps}"
     assert [r["server_id"] for r in rents] == [121925]
+    assert bl_out.get("127594", 0) >= now + 7000, "paused/churning server 127594 must enter cooldown blacklist"
 
     payload = build_order_payload(rents[0], cfg)
     assert payload["renting_server"] == 121925 and payload["type"] == "spot" and payload["spotprice"] == 7.05
@@ -389,20 +473,49 @@ def run_self_test():
     assert len(json.dumps(payload["env"])) <= 300, "Clore env must stay compact to avoid HTTP 500 code:1"
 
     # Low balance blocks new rents
-    _, _, rents_empty, _ = plan_clore_actions([], [srv_good], gross, 0.10, cfg)
+    _, _, rents_empty, _, _ = plan_clore_actions([], [srv_good], gross, 0.10, cfg)
     assert rents_empty == []
 
-    # Zero-share Peryn kill-switch: cancels aged active order on 0 shares (fail-open on None), blocks immediate re-rent
+    # Zero-share Peryn kill-switch: cancels aged active order on 0 shares (fail-open on None), blacklists 24h & blocks re-rent
     dead_ord = [{"id": 5, "si": 121925, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 7.0, "online": True, "ct": now - 1500, "gpu_array": ["RTX 3060 Ti"] * 11}]
-    c_zero, k_zero, r_zero, _ = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=0)
-    assert [c["id"] for c in c_zero] == [5] and k_zero == [] and r_zero == []
-    c_ok, k_ok, _, _ = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=5)
+    c_zero, k_zero, r_zero, _, bl_zero = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=0)
+    assert [c["id"] for c in c_zero] == [5] and k_zero == [] and r_zero == [] and bl_zero.get("121925", 0) >= now + 23 * 3600
+    c_ok, k_ok, _, _, _ = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=5)
     assert c_ok == [] and [k["id"] for k in k_ok] == [5]
-    c_none, k_none, _, _ = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=None)
+    c_none, k_none, _, _, _ = plan_clore_actions(dead_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=None)
     assert c_none == [] and [k["id"] for k in k_none] == [5]
     young_ord = [{**dead_ord[0], "ct": now - 300}]
-    c_yng, k_yng, _, _ = plan_clore_actions(young_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=0)
+    c_yng, k_yng, _, _, _ = plan_clore_actions(young_ord, [srv_good], gross, 10.0, cfg, now=now, peryn_accepted_1h=0)
     assert c_yng == [] and [k["id"] for k in k_yng] == [5]
+
+    # Zero-share pearlhash.io kill-switch: per-order worker match, 24h blacklist, fail-open on None
+    ph_cfg = {**cfg, "miner": "wildrig-ng", "pool": "stratum+tcp://pearl-eu-1.pearlhash.io:9000", "fee_pct": 1.0, "zero_share_kill_sec": 600}
+    ph_ord = [{"id": 2675189, "si": 121925, "image": "ghcr.io/nichesco/pearl:latest", "spot": True, "price": 7.0, "online": True, "ct": now - 700, "gpu_array": ["RTX 3060 Ti"] * 11}]
+    c_ph0, k_ph0, r_ph0, _, bl_ph0 = plan_clore_actions(ph_ord, [srv_good], gross, 10.0, ph_cfg, now=now, pearlhash_workers=[])
+    assert [c["id"] for c in c_ph0] == [2675189] and k_ph0 == [] and r_ph0 == [] and bl_ph0.get("121925", 0) >= now + 23 * 3600
+    # Next run with carried blacklist must NOT re-rent srv 121925
+    _, _, r_next, _, _ = plan_clore_actions([], [srv_good], gross, 10.0, ph_cfg, now=now + 120, blacklist=bl_ph0)
+    assert r_next == [], "blacklisted dead server must not be re-rented"
+    # Live matching worker keeps order running
+    live_wk = [{"name": "11xRTX3060Ti-O-2675189", "online": True, "last_share_at": now - 30, "hashrate": {"avg_5m": 5e14}}]
+    c_ph_ok, k_ph_ok, _, _, _ = plan_clore_actions(ph_ord, [srv_good], gross, 10.0, ph_cfg, now=now, pearlhash_workers=live_wk)
+    assert c_ph_ok == [] and [k["id"] for k in k_ph_ok] == [2675189]
+    # Unrelated worker does NOT save dead order
+    other_wk = [{"name": "VAST-1XRTX4090", "online": True, "last_share_at": now - 10, "hashrate": {"avg_5m": 3e14}}]
+    c_ph_oth, _, _, _, _ = plan_clore_actions(ph_ord, [srv_good], gross, 10.0, ph_cfg, now=now, pearlhash_workers=other_wk)
+    assert [c["id"] for c in c_ph_oth] == [2675189]
+    # Fail-open when pearlhash API is unreachable (None)
+    c_ph_err, k_ph_err, _, _, _ = plan_clore_actions(ph_ord, [srv_good], gross, 10.0, ph_cfg, now=now, pearlhash_workers=None)
+    assert c_ph_err == [] and [k["id"] for k in k_ph_err] == [2675189]
+    # Young order (<600s) is not killed yet
+    ph_yng = [{**ph_ord[0], "ct": now - 300}]
+    c_ph_y, k_ph_y, _, _, _ = plan_clore_actions(ph_yng, [srv_good], gross, 10.0, ph_cfg, now=now, pearlhash_workers=[])
+    assert c_ph_y == [] and [k["id"] for k in k_ph_y] == [2675189]
+
+    # Verify hardened defaults
+    if not any(k in os.environ for k in ("CLORE_MIN_RELIABILITY", "CLORE_BLOCKED_SERVERS", "CLORE_ZERO_SHARE_KILL_SEC")):
+        d_cfg = load_config()
+        assert d_cfg["min_reliability"] >= 0.85 and 128298 in d_cfg["blocked_servers"] and d_cfg["zero_share_kill_sec"] <= 600
 
     # min_price auto-retry: accepts profitable raise, rejects unprofitable or over-budget
     ok1, mp1, _, roi1 = can_retry_min_price(9.97, 7.58, 15.0, 20.0, 0.0)
@@ -426,6 +539,9 @@ def main():
     if not cfg["dry_run"] and not cfg["api_key"]:
         raise RuntimeError("CLORE_API_KEY is required when DRY_RUN=false")
 
+    now = time.time()
+    bl = load_blacklist(cfg["blacklist_file"], now)
+
     price_usd, price_src = fetch_pearl_price_usd()
     net_h, rw, bt, net_src = fetch_conservative_pearl_network()
     usd_per_100th_hr = ((3600.0 / bt) * rw) / (net_h / 1e14) * price_usd
@@ -447,15 +563,23 @@ def main():
     if cfg["miner"] == "peryn" and orders:
         peryn_accepted_1h = fetch_peryn_accepted_1h(cfg["wallet"])
 
-    cancels, keeps, rents, planned_daily = plan_clore_actions(
-        orders, servers, usd_per_100th_hr, usd_balance, cfg, peryn_accepted_1h=peryn_accepted_1h
+    pearlhash_workers = None
+    if "pearlhash.io" in cfg["pool"].lower() and orders:
+        pearlhash_workers = fetch_pearlhash_workers(cfg["wallet"])
+
+    cancels, keeps, rents, planned_daily, new_bl = plan_clore_actions(
+        orders, servers, usd_per_100th_hr, usd_balance, cfg,
+        now=now, peryn_accepted_1h=peryn_accepted_1h, pearlhash_workers=pearlhash_workers, blacklist=bl,
     )
 
     mode_tag = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== Pearl Clore.ai Switcher ({mode_tag}) ===")
     print(f"Market : PEARL=${price_usd:.4f} ({price_src}) | Net={net_h/1e18:.2f} EH/s ({net_src}) | Gross=${usd_per_100th_hr:.4f}/hr per 100 TH/s")
     p_tag = f" | PERYN_1H={peryn_accepted_1h}" if peryn_accepted_1h is not None else ""
-    print(f"Rules  : BAL=${usd_balance:.2f} ({cfg['currency']}) MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_ORD={cfg['max_orders']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% BLOCK={','.join(sorted(cfg['blocked_countries'])) or 'none'}{p_tag}")
+    if pearlhash_workers is not None:
+        ph_on = sum(1 for w in pearlhash_workers if isinstance(w, dict) and w.get("online"))
+        p_tag += f" | PH_WK={ph_on}/{len(pearlhash_workers)}"
+    print(f"Rules  : BAL=${usd_balance:.2f} ({cfg['currency']}) MAX_DAILY=${cfg['max_daily_usd']:.2f} MAX_ORD={cfg['max_orders']} | START>={cfg['start_roi_pct']:.1f}% STOP<{cfg['stop_roi_pct']:.1f}% | MINER={cfg['miner']} FEE={cfg['fee_pct']:.1f}% REL>={cfg['min_reliability']*100:.0f}% BLOCK={','.join(sorted(cfg['blocked_countries'])) or 'none'} BL={len(new_bl)}{p_tag}")
 
     if keeps or cancels:
         print("\nManaged Orders:")
@@ -467,7 +591,7 @@ def main():
     all_scored = []
     for s in servers:
         for m in (["spot"] if cfg["allow_spot"] else []) + (["on-demand"] if cfg["allow_on_demand"] else []):
-            sc = score_server(s, m, usd_per_100th_hr, cfg)
+            sc = score_server(s, m, usd_per_100th_hr, cfg, blacklist=new_bl, now=now)
             if sc:
                 all_scored.append(sc)
     all_scored.sort(key=lambda x: x["roi_pct"], reverse=True)
@@ -517,6 +641,8 @@ def main():
             print(f"[err] RENT srv={r['server_id']} -> HTTP {e.code}: {detail}", file=sys.stderr)
         except Exception as e:
             print(f"[err] RENT srv={r['server_id']}: {e}", file=sys.stderr)
+
+    save_blacklist(cfg["blacklist_file"], new_bl, now)
 
 
 if __name__ == "__main__":
